@@ -1,0 +1,34 @@
+{
+  "place": "none",
+  "title": "Task board",
+  "palette": [
+    {
+      "title": "Task board: open in a new tab",
+      "command": "tab.new",
+      "args": {
+        "mod": "board",
+        "name": "Task board"
+      },
+      "words": "board tasks kanban todo задачі дошка канбан"
+    },
+    {
+      "title": "Task board: open beside",
+      "command": "pane.split",
+      "args": {
+        "direction": "right",
+        "mod": "board"
+      },
+      "words": "board tasks kanban todo задачі дошка канбан"
+    },
+    {
+      "title": "Task board: answer the agent that waits longest",
+      "command": "board.answer",
+      "words": "board answer agent blocked needs you відповісти агент чекає"
+    },
+    {
+      "title": "Task board: Focus (only what needs you)",
+      "command": "board.focus",
+      "words": "board focus needs you фокус"
+    }
+  ]
+}

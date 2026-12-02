@@ -1,0 +1,10 @@
+{
+  "tasks": [
+    {
+      "id": "mx63fqbkbvda",
+      "text": "Застосувати фікс C:\\Users\\Gelios\\Desktop\\fix-mcp-hub-state-file-hash.md. Попередньо проаналізувати https://gitlab.com/corsair-gaming/software/olympus/agent-configs/-/merge_requests/32 що б не було конфліктів",
+      "column": "done",
+      "created": 1796213997056
+    }
+  ]
+}

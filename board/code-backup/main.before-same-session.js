@@ -1,0 +1,2038 @@
+// Task board: three columns (To do, In progress, Done), one board for all projects.
+// Each task is its own Markdown file: ~/.config/herdr-app/board/tasks/<id>.md —
+// a small header (title, project, column, created), then the description.
+// The chips on top filter the board by project; new tasks get the chosen project
+// (with "All": the shown space's name).
+// Click a card to edit its title and description. Tasks remember the agent working on them
+// ("agent: t17"), so cards show when it waits for the person, works or finished.
+// The link icon copies the task's file path for an agent; the file itself tells the agent to set "column: doing"
+// when it starts. Changes made outside the board (by agents) show up by themselves.
+// An opened task shows its Progress as formatted Markdown (edited only after "Edit"); cards count
+// its checkboxes ("5/7"), and in Review show the agent's closing "### Result" block.
+
+import { View, div, svg, image } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView } from "gpui-base";
+import {
+  theme, settings, panes, spaces, run, appHome, readTextFile, writeTextFile, watchFolder, checking, notify,
+  openOverlay, closeOverlay, props, knownAgents, shared, setShared, pickFolder, agents, hc, exec, home,
+  terminals, window, nextCommand,
+} from "herdr";
+import * as fs from "fs/promises";
+
+const COLUMNS = [
+  { id: "todo", title: "To do", dot: "muted", empty: "Empty. Add a task above." },
+  { id: "doing", title: "In progress", dot: "working", empty: "Nothing in progress." },
+  { id: "review", title: "Review", dot: "ansi5", empty: "Nothing to review. Finished work lands here." },
+  { id: "done", title: "Done", dot: "done", empty: "Nothing finished yet." },
+];
+const COLUMN_IDS = COLUMNS.map((c) => c.id);
+// What people (or agents) might write in the header instead of the exact ids.
+const COLUMN_ALIASES = {
+  "todo": "todo", "to do": "todo", "to-do": "todo",
+  "doing": "doing", "in progress": "doing", "in_progress": "doing", "in-progress": "doing", "inprogress": "doing", "progress": "doing",
+  "review": "review", "in review": "review", "in-review": "review", "in_review": "review", "to review": "review",
+  "ready": "review", "ready for review": "review", "check": "review",
+  "done": "done", "finished": "done",
+};
+const NARROW = 760; // вужче за це колонки стають одна під одною
+const KNOWN_KEYS = ["title", "project", "column", "created", "agent"];
+
+// Written into every task file, right under the header: the instructions an agent sees.
+const NOTE = "<!-- Herdr task board. Agent: as soon as you start working on this task, change \"column: todo\" " +
+  "to \"column: doing\" in the header above, add the line \"agent: <the value of $HC_TERMINAL_ID>\" to it " +
+  "(your terminal's address, e.g. agent: t17; skip it if that variable isn't set) and save the file. " +
+  "When you have finished the work, set \"column: review\": the person checks the result. Set \"column: done\" " +
+  "only after the person has reviewed and accepted it (or tells you to). " +
+  "Write your progress, findings and results " +
+  "under the \"## Progress\" heading at the end of this file (add to what's there, don't remove it); " +
+  "write steps as \"- [ ]\" / \"- [x]\" checkboxes (the card counts them). When you finish, end the Progress with " +
+  "a short \"### Result\" block: 1-3 lines on what was done and a link to the result (a URL, or a file as " +
+  "[name](<C:/path/to/file>)); the board's Review card shows that block. " +
+  "Don't change the task's description between this comment and that heading. Keep the header lines as they are. -->";
+const NOTE_RE = /^\s*<!--\s*Herdr task board[\s\S]*?-->[ \t]*(?:\r?\n)?/;
+// The line that starts the Progress section. The first progress heading in the body counts,
+// in English or Ukrainian, with or without more words after it ("## Прогрес (Claude Code, …)").
+const PROGRESS_HEADING = "## Progress";
+const PROGRESS_RE = /^##[ \t]+(?:Progress|Прогрес)(?=[\s(:—-]|$)[^\r\n]*$/im;
+const BARE_HEADING_RE = /^##[ \t]+(?:Progress|Прогрес)[ \t]*$/gim;
+
+// Splits a task's body into its description and the Progress section under it.
+function splitProgress(body) {
+  const m = PROGRESS_RE.exec(body);
+  if (!m) return { description: cleanText(body), progress: "" };
+  // A heading with more words says who or when: it stays, as the first line of the progress.
+  const heading = m[0].trim();
+  const rest = body.slice(m.index + m[0].length);
+  const kept = /^##[ \t]+(?:Progress|Прогрес)[ \t]*$/i.test(heading) ? rest : `${heading}\n${rest}`;
+  return { description: cleanText(body.slice(0, m.index)), progress: cleanText(kept.replace(BARE_HEADING_RE, "")).replace(/\n{3,}/g, "\n\n") };
+}
+
+// "### Result" (also "## Result", "### Результат", "### Result (round 2)"): the short summary
+// agents end their work with. The last one in the progress counts.
+const RESULT_RE = /^(#{2,4})[ \t]+(?:Results?|Результати?|Підсумок)(?=[\s(:—-]|$)[^\n]*$/gim;
+const HEADING_RE = /^(#{1,6})[ \t]/;
+
+// The last Result block of a task's progress, without its heading ("" when there's none).
+function resultOf(progress) {
+  const text = String(progress ?? "");
+  let last = null;
+  RESULT_RE.lastIndex = 0;
+  for (let m; (m = RESULT_RE.exec(text));) last = { at: m.index + m[0].length, level: m[1].length };
+  if (!last) return "";
+  const out = [];
+  for (const line of text.slice(last.at).split("\n").slice(1)) {
+    // It ends at the next heading of its level or above (a new round, a new section).
+    const h = HEADING_RE.exec(line);
+    if (h && h[1].length <= last.level) break;
+    out.push(line);
+  }
+  return cleanText(out.join("\n"));
+}
+
+// A Result short enough for a card: its first lines (an agent may write more than asked).
+function shortResult(md, max = 4) {
+  const lines = md.split("\n");
+  const kept = [];
+  let filled = 0;
+  for (const line of lines) {
+    if (line.trim() && ++filled > max) return `${cleanText(kept.join("\n"))}\n\n…`;
+    kept.push(line);
+  }
+  return md;
+}
+
+// Files a link opens with their app; others (scripts, programs) are only shown in their folder.
+const DOC_EXT = /\.(?:md|markdown|txt|log|json|jsonl|csv|tsv|xlsx?|docx?|pptx?|odt|ods|pdf|png|jpe?g|gif|webp|bmp|svg|html?|xml|ya?ml|toml|diff|patch)$/i;
+
+// Checkboxes in the progress ("- [x] step"): how many there are, how many are ticked.
+function checkCount(progress) {
+  const text = String(progress ?? "").replace(/^[ \t]*```[\s\S]*?^[ \t]*```/gm, "");
+  let done = 0;
+  let total = 0;
+  for (const m of text.matchAll(/^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[([ xX])\]/gm)) {
+    total++;
+    if (m[1] !== " ") done++;
+  }
+  return { done, total };
+}
+
+function newId() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+
+// File names say what's inside: <project>--<title>--<id>.md, Cyrillic spelled in Latin letters.
+// The id at the end never changes: it's how the board (and an agent) finds a task.
+const TRANSLIT = {
+  а: "a", б: "b", в: "v", г: "h", ґ: "g", д: "d", е: "e", є: "ie", ж: "zh", з: "z", и: "y", і: "i", ї: "i",
+  й: "i", к: "k", л: "l", м: "m", н: "n", о: "o", п: "p", р: "r", с: "s", т: "t", у: "u", ф: "f", х: "kh",
+  ц: "ts", ч: "ch", ш: "sh", щ: "shch", ь: "", ю: "iu", я: "ia", ы: "y", э: "e", ё: "io", ъ: "",
+};
+
+function slug(text, max) {
+  const latin = [...String(text ?? "").toLowerCase()].map((c) => TRANSLIT[c] ?? c).join("");
+  let s = latin.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  if (s.length > max) {
+    s = s.slice(0, max);
+    const cut = s.lastIndexOf("-");
+    if (cut > max / 2) s = s.slice(0, cut);
+    s = s.replace(/-+$/, "");
+  }
+  return s;
+}
+
+function fileNameOf(task) {
+  return [slug(task.project, 24), slug(task.title, 40), task.id].filter(Boolean).join("--") + ".md";
+}
+
+// The id from a file name: the part after the last "--" (an older name is the id alone).
+function idOf(name) {
+  const m = /^(.*)\.md$/i.exec(name);
+  if (!m) return null;
+  const at = m[1].lastIndexOf("--");
+  const id = at >= 0 ? m[1].slice(at + 2) : m[1];
+  return /^[A-Za-z0-9_-]+$/.test(id) ? id : null;
+}
+
+const oneLine = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
+const unquote = (s) => (/^(["']).*\1$/.test(s) ? s.slice(1, -1) : s);
+const cleanText = (s) => String(s ?? "").replace(/\r\n/g, "\n").replace(/^(?:[ \t]*\n)+/, "").replace(/\s+$/, "");
+
+// Tolerant: a file without a header is all description; unknown header lines are kept.
+function parseTask(id, text) {
+  const src = String(text ?? "").replace(/^﻿/, "");
+  const m = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)$/.exec(src);
+  const meta = {};
+  const extra = [];
+  let body = src;
+  if (m) {
+    for (const line of m[1].split(/\r?\n/)) {
+      const kv = /^\s*([A-Za-z_][\w-]*)\s*:\s*(.*?)\s*$/.exec(line);
+      if (kv && KNOWN_KEYS.includes(kv[1].toLowerCase())) meta[kv[1].toLowerCase()] = unquote(kv[2]);
+      else if (line.trim()) extra.push(line);
+    }
+    body = m[2];
+  }
+  const { description, progress } = splitProgress(body.replace(NOTE_RE, ""));
+  const created = Number(meta.created);
+  return {
+    id,
+    title: oneLine(meta.title) || oneLine(description.split("\n")[0]) || "Untitled",
+    project: oneLine(meta.project),
+    column: COLUMN_ALIASES[oneLine(meta.column).toLowerCase()] ?? "todo",
+    created: Number.isFinite(created) ? created : 0,
+    // The terminal working on it ("t17", "vps/t7"); empty while nobody does.
+    agent: /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?$/.test(oneLine(meta.agent)) ? oneLine(meta.agent) : "",
+    description,
+    progress,
+    extra,
+  };
+}
+
+function serializeTask(task) {
+  const head = [
+    `title: ${oneLine(task.title) || "Untitled"}`,
+    `project:${oneLine(task.project) ? ` ${oneLine(task.project)}` : ""}`,
+    `column: ${task.column}`,
+    `created: ${task.created}`,
+    ...(oneLine(task.agent) ? [`agent: ${oneLine(task.agent)}`] : []),
+    ...(task.extra ?? []),
+  ];
+  const body = cleanText(task.description);
+  const progress = cleanText(task.progress);
+  return `---\n${head.join("\n")}\n---\n${NOTE}\n\n${body ? body + "\n\n" : ""}${PROGRESS_HEADING}\n${progress ? `\n${progress}\n` : ""}`;
+}
+
+// The last agents each machine reported (shared with Herdr's + menu), shown at once while
+// knownAgents() checks again.
+const KNOWN = "new-menu.agents";
+
+// The agent's icon from the app's program table: a one-color glyph or a picture.
+function agentIcon(p, size, color) {
+  if (!p?.icon) return div().w(size).flex_none();
+  return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
+}
+
+// Projects added on the board (+ Project), with their folders: board/projects.json,
+// { "projects": [ { "name": "agent-configs", "folder": "F:\\...\\agent-configs" } ] }.
+function parseRegistry(text) {
+  if (text == null || !text.trim()) return [];
+  const data = JSON.parse(text); // a broken file throws: it isn't overwritten
+  const list = Array.isArray(data) ? data : data?.projects;
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((p) => p && oneLine(p.name))
+    .map((p) => ({ name: oneLine(p.name), folder: typeof p.folder === "string" ? p.folder.trim() : "" }));
+}
+const serializeRegistry = (list) => JSON.stringify({ projects: list }, null, 2) + "\n";
+const sameFolder = (a, b) => {
+  const norm = (f) => String(f ?? "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return Boolean(norm(a)) && norm(a) === norm(b);
+};
+const baseName = (f) => String(f ?? "").split(/[\\/]/).filter(Boolean).pop() ?? "";
+
+// A path as the person's system writes it (backslashes on Windows): what agents get.
+const shownPath = (p) => (/^[A-Za-z]:/.test(p) || p.includes("\\") ? p.replace(/\//g, "\\") : p);
+
+// Agents whose command takes the first message as a plain argument, so Herdr's `task` works.
+// Others don't (OpenCode reads it as a folder, and its --prompt only fills the input):
+// they get the message typed in with `hc send` once they're up.
+const TASK_AS_ARGUMENT = new Set(["claude", "codex"]);
+
+// Agents left out of "Start with…" (the person doesn't want them offered).
+const HIDDEN_AGENTS = new Set(["copilot"]);
+
+// Agents whose model can be chosen at start, and how their models are listed.
+const MODEL_AGENTS = new Set(["claude", "codex", "opencode", "antigravity"]);
+const MODEL_LISTS = "board.model-lists"; // shared: the last list each agent gave
+const LAST_MODEL = "board.last-model"; // shared: the model last picked per agent
+// Claude Code's aliases always mean the latest model of each kind.
+const CLAUDE_MODELS = [
+  { group: "Anthropic", id: "fable", name: "Fable (latest)" },
+  { group: "Anthropic", id: "opus", name: "Opus (latest)" },
+  { group: "Anthropic", id: "sonnet", name: "Sonnet (latest)" },
+  { group: "Anthropic", id: "haiku", name: "Haiku (latest)" },
+];
+const onWindows = () => /^[A-Za-z]:/.test(appHome());
+
+// Runs a command line in the person's shell (npm's .cmd launchers need one on Windows).
+const shell = (line) => (onWindows()
+  ? exec("pwsh", ["-NoLogo", "-NoProfile", "-Command", line], { timeout: 90000 })
+  : exec("sh", ["-lc", line], { timeout: 90000 }));
+
+// [{ group, id, name }] for an agent, newest list from the agent itself.
+async function loadModels(key) {
+  if (key === "claude") return CLAUDE_MODELS;
+  if (key === "codex") {
+    // Codex keeps the list its picker shows in ~/.codex/models_cache.json.
+    const data = JSON.parse((await readTextFile(`${home()}/.codex/models_cache.json`)) ?? "{}");
+    return (data.models ?? [])
+      .filter((m) => m && m.slug && m.visibility !== "hide")
+      .map((m) => ({ group: "OpenAI", id: m.slug, name: m.display_name || m.slug }));
+  }
+  if (key === "antigravity") {
+    const out = (await shell("agy models")).stdout;
+    return out.split(/\r?\n/).map((line) => line.split("\t")).filter((p) => p.length >= 2 && p[0].trim())
+      .map(([id, name]) => ({ group: "Google", id: id.trim(), name: name.trim() || id.trim() }));
+  }
+  if (key === "opencode") {
+    // "provider/model" per line; grouped by provider.
+    const out = (await shell("opencode models")).stdout;
+    return out.split(/\r?\n/).map((l) => l.trim()).filter((l) => /^[^\s/]+\/\S+$/.test(l))
+      .map((l) => ({ group: l.slice(0, l.indexOf("/")), id: l, name: l.slice(l.indexOf("/") + 1) }));
+  }
+  return [];
+}
+
+// The command that starts an agent with a model (no model: as the agent is set up).
+function argvWithModel(agent, model) {
+  const argv = agent.run ?? [agent.key];
+  if (!model) return argv;
+  if (agent.key === "claude" || agent.key === "antigravity") return [...argv, "--model", model];
+  if (agent.key === "codex") return [...argv, "-m", model];
+  if (agent.key === "opencode") {
+    // OpenCode's window has no --model: a private server (--standalone) with an inline config does it
+    // (the shared background server would keep its own model). Tested by hand.
+    const config = JSON.stringify({ model }).replace(/'/g, "");
+    return onWindows()
+      ? ["pwsh", "-NoLogo", "-NoProfile", "-Command", `$env:OPENCODE_CONFIG_CONTENT='${config}'; ${argv.join(" ")} --standalone`]
+      : ["sh", "-c", `OPENCODE_CONFIG_CONTENT='${config}' exec ${argv.join(" ")} --standalone`];
+  }
+  return argv;
+}
+
+// Checks ok() every 100 ms until it gives something, for up to ms.
+async function waitUntil(cx, ok, ms) {
+  for (let waited = 0; waited < ms; waited += 100) {
+    const value = ok();
+    if (value) return value;
+    await cx.sleep(100);
+  }
+  return ok();
+}
+
+// What a new session gets as its first message.
+const startMessage = (shownPath) => `Herdr task: ${shownPath} - read this file and do the task it describes.`;
+
+// ---------- агенти, що працюють над задачами ----------
+
+// shared: { "<terminal address>": { id, title } } for tasks not done that know their agent.
+// The tab bar counts the blocked ones from it, even while the board isn't open.
+const LINKS = "board.links";
+// shared: { space, until }: the board just sent the person to an agent in that space,
+// so the tab bar keeps the board open there instead of restoring that space's own panel.
+const FOLLOW = "board.follow";
+// shared: how many tasks wait in Review (all projects), for the tab bar.
+const REVIEW_COUNT = "board.review";
+
+// How a task's agent is doing, as the board shows it. `kind`:
+// "you" (blocked: waits for the person), "review" (in Review: the person checks the result),
+// "check" (its turn ended while the task is in
+// progress), "working", "gone" (the agent quit or its terminal closed).
+const STATE_TEXT = { you: "needs you", review: "finished · review it", check: "stopped · check it", working: "working", gone: "agent closed" };
+
+// What a blocked agent asks: the lowest line on its screen that ends in a question
+// (the rule herdr-layouts' Board uses).
+function question(screen) {
+  const lines = String(screen ?? "").split(/\r?\n/)
+    .map((l) => l.replace(/^[\s│┃╭╰╮╯─━❯›>⎿⏺●•◆□☐✳*]+/u, "").replace(/[\s│┃]+$/u, "").trim())
+    .reverse();
+  const q = lines.find((l) => l.length >= 10 && /\p{L}/u.test(l) && /\?(\s|\)|$)/.test(l) && !l.startsWith("?") && !/shortcuts/i.test(l));
+  return !q ? "" : q.length > 200 ? `${q.slice(0, 199)}…` : q;
+}
+
+// 6m, 1h 05m, 2d.
+function dur(ms) {
+  const m = Math.max(0, Math.floor(ms / 60000));
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  return h < 24 ? `${h}h ${String(m % 60).padStart(2, "0")}m` : `${Math.floor(h / 24)}d`;
+}
+
+// Review's color (the theme's magenta): apart from Done's and the agents' colors.
+const reviewColor = (t) => t.ansi5 ?? t.accent;
+
+// A project's own color, the same everywhere, from the theme's terminal colors.
+const PROJECT_COLORS = ["ansi4", "ansi2", "ansi5", "ansi6", "ansi3", "ansi1", "ansi12", "ansi10", "ansi13", "ansi14", "ansi11", "ansi9"];
+function projectColor(name, t) {
+  let h = 0;
+  for (const ch of String(name ?? "").toLowerCase()) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return t[PROJECT_COLORS[h % PROJECT_COLORS.length]] ?? t.accent;
+}
+
+export default class Board extends View {
+  init(_props, cx) {
+    // The same mod also draws the "Start with…" popup (props.startMenu): no files, no watching.
+    if (props()?.startMenu) return this.initStartMenu(cx);
+    this.dir = `${appHome()}/board`;
+    this.tasksDir = `${this.dir}/tasks`;
+    this.tasks = [];
+    this.raw = new Map(); // id -> текст файлу, який ми бачили востаннє
+    this.files = new Map(); // id -> назва файлу зараз
+    this.projectsFile = `${this.dir}/projects.json`;
+    this.registry = []; // проєкти, додані через "+ Project": { name, folder }
+    this.registryRaw = null;
+    this.registryBroken = null;
+    this.newProject = null; // { folder }, поки людина підтверджує назву нового проєкту
+    this.projectName = InputState.new({ placeholder: "Project name" });
+    this.projectName.on("submit", (_e, cx) => this.confirmProject(cx));
+    this.broken = null;
+    this.notice = null;
+    this.loaded = false;
+    this.open = null; // id задачі, відкритої для редагування
+    this.base = null; // { title, description }, як їх завантажили в поля
+    this.armed = null; // кнопка видалення, яка чекає другого кліку
+    // Фільтр: null — усі проєкти, "" — без проєкту, інакше назва проєкту. Пам'ятається.
+    this.filter = null;
+    try {
+      const saved = localStorage.getItem("filter");
+      if (saved != null) this.filter = JSON.parse(saved);
+      if (this.filter != null && typeof this.filter !== "string") this.filter = null;
+    } catch { this.filter = null; }
+    this.width = 0;
+    this.handle = cx.focus_handle();
+
+    // Agents on the cards.
+    this.sel = null; // the card picked with the keyboard (j/k)
+    this.focusMode = false; // Focus: everything but what needs the person fades
+    this.asks = {}; // terminal address -> the question on its screen
+    this.askSig = "";
+    this.askedAt = 0;
+    this.asking = false;
+    this.linkTried = new Map(); // task id -> the agents already searched for its link
+    this.linkedAt = 0;
+    this.linking = false;
+    this.seenWorking = new Set(); // tasks in progress whose agent the board saw working
+    this.minute = Math.floor(Date.now() / 60000);
+    if (!checking()) {
+      cx.timer.every(2000, (cx) => this.tick(cx));
+      // board.answer / board.focus / board.next / board.prev: from keys.json, the palette or herdr-app do.
+      cx.spawn(async (cx) => {
+        for (;;) {
+          this.command(String(await nextCommand()).replace(/^board\./, ""), cx);
+          cx.notify();
+        }
+      });
+    }
+
+    this.newInput = InputState.new({ placeholder: "New task title… press Enter to add" });
+    this.newFocused = false;
+    this.newInput.on("submit", (_e, cx) => this.add(cx));
+    this.newInput.on("focus", (_e, cx) => { this.newFocused = true; cx.notify(); });
+    this.newInput.on("blur", (_e, cx) => { this.newFocused = false; cx.notify(); });
+
+    this.titleInput = InputState.new({ placeholder: "Task title" });
+    this.titleFocused = false;
+    this.titleInput.on("submit", (_e, cx) => this.saveDetail(cx));
+    this.titleInput.on("focus", (_e, cx) => { this.titleFocused = true; cx.notify(); });
+    this.titleInput.on("blur", (_e, cx) => { this.titleFocused = false; this.saveDetail(cx); cx.notify(); });
+
+    this.projectInput = InputState.new({ placeholder: "Project (optional)" });
+    this.projectFocused = false;
+    this.projectInput.on("submit", (_e, cx) => this.saveDetail(cx));
+    this.projectInput.on("focus", (_e, cx) => { this.projectFocused = true; cx.notify(); });
+    this.projectInput.on("blur", (_e, cx) => { this.projectFocused = false; this.saveDetail(cx); cx.notify(); });
+
+    // An opened task shows its progress as formatted text; the field below shows only after "Edit".
+    this.progressEditing = false;
+    this.linkAt = 0; // when a link in a card was clicked: that click doesn't also open the card
+    this.progressInput = TextareaState.new({ placeholder: "Agents write how the work goes here.", rows: 6 });
+    this.progressInput.set_soft_wrap(true);
+    this.progressInput.set_auto_grow(4, 1000);
+    this.progressFocused = false;
+    this.progressInput.on("focus", (_e, cx) => { this.progressFocused = true; cx.notify(); });
+    this.progressInput.on("blur", (_e, cx) => { this.progressFocused = false; this.saveDetail(cx); cx.notify(); });
+
+    this.descInput = TextareaState.new({ placeholder: "What to do: details, links, acceptance…", rows: 12 });
+    this.descInput.set_soft_wrap(true);
+    // Grows with the text instead of scrolling inside itself: the opened task scrolls as a whole.
+    this.descInput.set_auto_grow(10, 1000);
+    this.descFocused = false;
+    this.descInput.on("focus", (_e, cx) => { this.descFocused = true; cx.notify(); });
+    this.descInput.on("blur", (_e, cx) => { this.descFocused = false; this.saveDetail(cx); cx.notify(); });
+
+    cx.spawn(async (cx) => {
+      if (checking()) {
+        await this.reload();
+        cx.notify();
+        return;
+      }
+      try {
+        await fs.mkdir(this.tasksDir, { recursive: true });
+        await this.migrate();
+      } catch (e) {
+        this.notice = `Couldn't prepare the task folder: ${e?.message ?? e}`;
+      }
+      await this.reload();
+      // Tasks from before readable names (the file is just "<id>.md"): name them once.
+      try {
+        let renamed = false;
+        for (const [id, name] of this.files) {
+          if (name === `${id}.md`) { await this.rename(id, true); renamed = true; }
+        }
+        if (renamed) await this.reload();
+      } catch (e) {
+        this.notice = `Couldn't rename the task files: ${e?.message ?? e}`;
+      }
+      // Bring every task file to the current layout (agent note, "## Progress" section);
+      // files already in it aren't touched.
+      try {
+        for (const id of [...this.files.keys()]) await this.update(id, () => {});
+        await this.reload();
+      } catch {}
+      cx.notify();
+      // Відкрили з палітри (дошка вже має клавіатуру): одразу можна писати,
+      // а заголовок панелі показує людську назву замість "board".
+      const mine = panes().find((p) => p.focused && p.mod === "board");
+      if (mine) {
+        this.newInput.focus();
+        if (!mine.name) run("pane.rename", { pane: mine.pane, name: "Task board" });
+      }
+      // Board panes opened before the English translation still carry the old title.
+      for (const p of panes()) {
+        if (p.mod === "board" && p.name === "Дошка задач") run("pane.rename", { pane: p.pane, name: "Task board" });
+      }
+      // Opened with props { open: "<task id>" }: that task, opened (a link straight to one task).
+      const wanted = this.tasks.find((x) => x.id === props()?.open);
+      if (wanted) {
+        this.openDetail(wanted, cx);
+        cx.notify();
+      }
+      await this.watchLoop(cx);
+    });
+  }
+
+  async close() {
+    this.stopped = true;
+    this.watch?.cancel();
+  }
+
+  // ---------- файли ----------
+
+  path(id) {
+    return `${this.tasksDir}/${this.files.get(id) ?? `${id}.md`}`;
+  }
+
+  // Gives a task's file the name its title and project call for. Only for tasks still
+  // in To do: once an agent works on one, its path stays as the agent got it.
+  async rename(id, always = false) {
+    const from = this.files.get(id);
+    if (!from) return;
+    const text = await readTextFile(this.path(id));
+    if (text == null) return;
+    const task = parseTask(id, text);
+    if (!always && task.column !== "todo") return;
+    const to = fileNameOf(task);
+    if (to === from || (await readTextFile(`${this.tasksDir}/${to}`)) != null) return;
+    await writeTextFile(`${this.tasksDir}/${to}`, text, null);
+    this.files.set(id, to);
+    await fs.unlink(`${this.tasksDir}/${from}`);
+  }
+
+  // The path as the person's system writes it (backslashes on Windows): what agents get.
+  displayPath(id) {
+    return shownPath(this.path(id));
+  }
+
+  // The board used to keep everything in board/tasks.json: turn each task into its own file once.
+  async migrate() {
+    const old = `${this.dir}/tasks.json`;
+    const text = await readTextFile(old);
+    if (text == null) return;
+    let list;
+    try {
+      const data = JSON.parse(text);
+      list = Array.isArray(data) ? data : data?.tasks;
+    } catch {
+      return; // зламаний старий файл не чіпаємо
+    }
+    if (!Array.isArray(list)) return;
+    for (const x of list) {
+      if (!x || typeof x.text !== "string" || !x.text.trim()) continue;
+      const id = typeof x.id === "string" && /^[A-Za-z0-9_-]+$/.test(x.id) ? x.id : newId();
+      if ((await readTextFile(`${this.tasksDir}/${id}.md`)) != null) continue;
+      const task = {
+        id,
+        title: x.text,
+        project: "",
+        column: COLUMN_IDS.includes(x.column) ? x.column : "todo",
+        created: typeof x.created === "number" ? x.created : Date.now(),
+        description: "",
+        progress: "",
+        extra: [],
+      };
+      await writeTextFile(`${this.tasksDir}/${fileNameOf(task)}`, serializeTask(task), null);
+    }
+    // Keep the old file as a backup, out of the board's way.
+    const backup = `${old}.migrated`;
+    await writeTextFile(backup, text, await readTextFile(backup));
+    await fs.unlink(old);
+  }
+
+  // Reads every task file. Returns whether anything changed since the last read.
+  async reload() {
+    let names = [];
+    try {
+      if (await fs.exists(this.tasksDir)) names = await fs.readdir(this.tasksDir);
+    } catch (e) {
+      this.broken = `Couldn't read the task folder: ${e?.message ?? e}`;
+      this.loaded = true;
+      return true;
+    }
+    const raw = new Map();
+    const files = new Map();
+    const byId = new Map();
+    for (const entry of names) {
+      const name = String(entry).split(/[\\/]/).pop();
+      const id = idOf(name);
+      if (!id) continue;
+      let text;
+      try { text = await readTextFile(`${this.tasksDir}/${name}`); } catch { continue; }
+      if (text == null) continue;
+      const task = parseTask(id, text);
+      // Two files with one id (a rename caught halfway): the one named as it should be wins.
+      if (byId.has(id) && files.get(id) === fileNameOf(byId.get(id))) continue;
+      raw.set(id, text);
+      files.set(id, name);
+      byId.set(id, task);
+    }
+    const tasks = [...byId.values()];
+    tasks.sort((a, b) => a.created - b.created || a.id.localeCompare(b.id));
+    let regText = null;
+    try { regText = await readTextFile(this.projectsFile); } catch {}
+    const changed = !this.loaded || this.broken != null || raw.size !== this.raw.size || regText !== this.registryRaw ||
+      [...raw].some(([k, v]) => this.raw.get(k) !== v) || [...files].some(([k, v]) => this.files.get(k) !== v);
+    this.registryRaw = regText;
+    try {
+      this.registry = parseRegistry(regText);
+      this.registryBroken = null;
+    } catch (e) {
+      this.registryBroken = `board/projects.json is broken (${e?.message ?? e}); fix or delete it.`;
+    }
+    this.files = files;
+    this.raw = raw;
+    this.tasks = tasks;
+    this.broken = null;
+    this.loaded = true;
+    if (this.open) this.syncDetail();
+    this.publishLinks();
+    return changed;
+  }
+
+  // ---------- агенти задач ----------
+
+  publishLinks() {
+    const links = {};
+    for (const t of this.tasks) {
+      if (t.agent && t.column !== "done" && !links[t.agent]) links[t.agent] = { id: t.id, title: t.title };
+    }
+    if (JSON.stringify(links) !== JSON.stringify(shared(LINKS) ?? {})) setShared(LINKS, links);
+    // The tab bar's Review count.
+    const review = this.tasks.filter((t) => t.column === "review").length;
+    if ((shared(REVIEW_COUNT) ?? 0) !== review) setShared(REVIEW_COUNT, review);
+  }
+
+  // Every task's agent as it is now: { address, kind, status, since, program, pane }, or none.
+  // Built once per draw from Herdr's live lists.
+  agentStates() {
+    const tabs = new Map();
+    for (const s of spaces()) for (const tab of s.tabs) tabs.set(tab.id, tab);
+    const live = new Map(agents().map((a) => [a.address, a]));
+    const alive = new Set(terminals().map((x) => x.address));
+    const out = new Map();
+    for (const task of this.tasks) {
+      if (!task.agent) continue;
+      const a = live.get(task.agent);
+      const pane = panes().find((p) => p.terminal === task.agent) ?? null;
+      if (!a) {
+        out.set(task.id, { address: task.agent, kind: "gone", status: alive.has(task.agent) ? "exited" : "gone", since: null, program: null, pane });
+        continue;
+      }
+      const tab = tabs.get(a.tab);
+      const kind = a.status === "blocked" ? "you" : a.status === "working" ? "working" : "check";
+      const since = a.status === "working" ? tab?.working_since ?? null : tab?.changed_at ?? null;
+      out.set(task.id, { address: a.address, kind, status: a.status, since, program: a.program, pane });
+    }
+    return out;
+  }
+
+  // How a card shows: "you" / "review" / "check" / "working" / "gone" for tasks still open, else null.
+  kindOf(task, states) {
+    if (task.column === "done") return null;
+    const s = states.get(task.id);
+    // In Review the person is next, whatever the agent does (or with no agent at all).
+    if (task.column === "review") return s?.kind === "you" ? "you" : s?.kind === "working" ? "working" : "review";
+    if (!s) return null;
+    // An agent that ended its turn on a task nobody started isn't a result to check.
+    if (s.kind === "check" && task.column !== "doing") return null;
+    return s.kind;
+  }
+
+  // Cards follow their agents: In progress -> Review when the agent ends its turn (Herdr's
+  // "done", or "idle" after the board saw it working), Review -> In progress when it works on
+  // it again (the person asked for changes). Done is only ever set by the person or the agent.
+  autoMove(cx, states) {
+    if (this.busy || checking()) return;
+    const linked = new Map(); // address -> how many open tasks name it
+    for (const t of this.tasks) if (t.agent && t.column !== "done") linked.set(t.agent, (linked.get(t.agent) ?? 0) + 1);
+    const moves = [];
+    for (const task of this.tasks) {
+      const s = states.get(task.id);
+      if (!s || s.kind === "gone") continue;
+      if (task.column === "doing") {
+        if (s.status === "working") this.seenWorking.add(task.id);
+        else if (s.status === "done" || (s.status === "idle" && this.seenWorking.has(task.id))) moves.push([task, "review"]);
+      } else if (task.column === "review" && s.status === "working" && linked.get(s.address) === 1) {
+        // Only when that agent has no other open task (it may be working on a new one).
+        moves.push([task, "doing"]);
+      }
+    }
+    if (!moves.length) return;
+    for (const [task, column] of moves) {
+      task.column = column;
+      if (column === "review") this.seenWorking.delete(task.id);
+      else this.seenWorking.add(task.id);
+    }
+    cx.notify();
+    // Only if the file still says what the board saw: an agent or the person may have moved it meanwhile.
+    this.act(cx, async () => {
+      for (const [task, column] of moves) {
+        const from = column === "review" ? "doing" : "review";
+        await this.update(task.id, (t) => { if (t.column === from) t.column = column; });
+      }
+    });
+  }
+
+  // Every 2 s: questions of blocked agents, links for tasks that don't know their agent,
+  // and a redraw when the minute changes (the "waiting 6m" timers).
+  tick(cx) {
+    if (this.stopped || !this.loaded) return;
+    const states = this.agentStates();
+    // Moving finished work to Review also while the window is hidden: that's when agents finish.
+    this.autoMove(cx, states);
+    if (window() && window().visible === false) return;
+    const blocked = [...new Set(this.tasks.filter((t) => this.kindOf(t, states) === "you").map((t) => states.get(t.id).address))].sort();
+    const sig = blocked.join(" ");
+    if (sig !== this.askSig || (blocked.length && Date.now() - this.askedAt > 6000)) this.readAsks(cx, blocked);
+    this.askSig = sig;
+    this.autoLink(cx);
+    const minute = Math.floor(Date.now() / 60000);
+    if (minute !== this.minute) {
+      this.minute = minute;
+      if (states.size) cx.notify();
+    }
+  }
+
+  readAsks(cx, addresses) {
+    if (this.asking) return;
+    this.asking = true;
+    this.askedAt = Date.now();
+    cx.spawn(async (cx) => {
+      const next = {};
+      for (const address of addresses) {
+        let q = "";
+        try {
+          const r = await hc(["read", address, "--lines", "60"]);
+          if (r.code === 0) q = question(r.stdout);
+        } catch {}
+        if (q) next[address] = q;
+      }
+      this.asking = false;
+      if (JSON.stringify(next) !== JSON.stringify(this.asks)) {
+        this.asks = next;
+        cx.notify();
+      }
+    });
+  }
+
+  // A task in progress that doesn't say which agent has it (an agent that didn't write
+  // "agent:", or one started before the board asked for it): look in the agents' screens and
+  // history for the line that handed it over ("Herdr task: …<id>.md" typed in as a message)
+  // and write that agent down. Only one agent may have it: an agent that merely showed the
+  // file somewhere (in a tool's output) doesn't count, and with two candidates nothing is guessed.
+  autoLink(cx) {
+    if (this.linking || this.busy || Date.now() - this.linkedAt < 15000) return;
+    const orphans = this.tasks.filter((t) => t.column === "doing" && !t.agent);
+    if (!orphans.length) return;
+    const live = agents().map((a) => a.address).sort();
+    const todo = orphans.filter((t) => this.linkTried.get(t.id) !== live.join(" "));
+    if (!todo.length) return;
+    this.linking = true;
+    this.linkedAt = Date.now();
+    cx.spawn(async (cx) => {
+      const found = new Map(); // task id -> the agents that got it
+      for (const address of live) {
+        let text = "";
+        try {
+          const r = await hc(["read", address, "--lines", "4000"]);
+          if (r.code === 0) text = r.stdout;
+        } catch {}
+        for (const t of todo) {
+          // A message line: only prompt marks before it, not a tool's output (⎿, numbers, quotes).
+          const handed = new RegExp(`^[ \\t❯›>│┃]*Herdr task: .*--${t.id}\\.md`, "m");
+          if (handed.test(text)) found.set(t.id, [...(found.get(t.id) ?? []), address]);
+        }
+      }
+      for (const t of todo) this.linkTried.set(t.id, live.join(" "));
+      let wrote = false;
+      for (const [id, list] of found) {
+        if (list.length !== 1) continue;
+        const address = list[0];
+        try {
+          await this.update(id, (task) => { if (!task.agent) task.agent = address; });
+          wrote = true;
+        } catch {}
+      }
+      this.linking = false;
+      if (wrote) {
+        await this.reload();
+        cx.notify();
+      }
+    });
+  }
+
+  // Shows the agent's terminal (its space and tab), keeping the board open beside it.
+  goToAgent(task, cx) {
+    const address = task.agent;
+    if (!address) return;
+    const pane = panes().find((p) => p.terminal === address);
+    if (pane) {
+      const space = spaces().find((s) => s.tabs.some((x) => x.id === pane.tab));
+      if (space && !space.active) setShared(FOLLOW, { space: space.id, until: Date.now() + 4000 });
+      run("pane.focus", { pane: pane.pane });
+      return;
+    }
+    // A sub-agent without a pane of its own: a peek over the tab.
+    if (terminals().some((x) => x.address === address)) {
+      run("terminal.peek", { terminal: address });
+      return;
+    }
+    notify({ title: "That agent is gone", body: `Its terminal (${address}) is closed.`, level: "warning", timeout: 4000 });
+  }
+
+  command(c, cx) {
+    if (c === "answer") {
+      // The agent that has waited for the person the longest.
+      const states = this.agentStates();
+      const first = this.sorted(this.tasks.filter((t) => this.kindOf(t, states) === "you"), states)[0];
+      if (first) { this.sel = first.id; this.goToAgent(first, cx); }
+      else notify({ title: "No agent waits for you", level: "info", timeout: 2500 });
+    } else if (c === "focus") this.setFocusMode(!this.focusMode, cx);
+    else if (c === "next") this.moveSel(1, cx);
+    else if (c === "prev") this.moveSel(-1, cx);
+  }
+
+  setFocusMode(on, cx) {
+    this.focusMode = on;
+    if (on) {
+      const states = this.agentStates();
+      const waiting = this.ordered(states).filter((t) => this.kindOf(t, states) === "you");
+      if (!waiting.some((t) => t.id === this.sel)) this.sel = waiting[0]?.id ?? this.sel;
+    }
+    this.handle.focus();
+    cx.notify();
+  }
+
+  // The cards in the order they show: column by column, top to bottom.
+  ordered(states) {
+    return COLUMN_IDS.flatMap((c) => this.sorted(this.visible().filter((t) => t.column === c), states));
+  }
+
+  // Within a column: what needs the person first, then results to check, then the rest.
+  sorted(list, states) {
+    const rank = { you: 0, check: 1, review: 1, working: 2 };
+    return list.slice().sort((a, b) => {
+      const ka = rank[this.kindOf(a, states)] ?? 3;
+      const kb = rank[this.kindOf(b, states)] ?? 3;
+      if (ka !== kb) return ka - kb;
+      // Waiting the longest first.
+      if (ka === 0) return (states.get(a.id)?.since ?? 0) - (states.get(b.id)?.since ?? 0);
+      return 0;
+    });
+  }
+
+  // j/k: the next or previous card (in Focus: the next one that needs the person).
+  moveSel(by, cx) {
+    const states = this.agentStates();
+    let list = this.ordered(states);
+    if (this.focusMode) list = list.filter((t) => this.kindOf(t, states) === "you");
+    if (!list.length) return;
+    const i = list.findIndex((t) => t.id === this.sel);
+    this.sel = list[i < 0 ? 0 : Math.max(0, Math.min(list.length - 1, i + by))].id;
+    cx.notify();
+  }
+
+  async watchLoop(cx) {
+    for (;;) {
+      if (this.stopped) return;
+      let w;
+      try {
+        w = this.watch = watchFolder(this.dir);
+      } catch {
+        return this.pollFallback(cx);
+      }
+      // Стеження могли забрати й видати заново: перечитуємо, щоб нічого не пропустити.
+      await this.refresh(cx);
+      try {
+        await w;
+      } catch {
+        return this.pollFallback(cx);
+      }
+      await this.refresh(cx);
+    }
+  }
+
+  pollFallback(cx) {
+    if (this.stopped) return;
+    cx.timer.every(5000, (cx) => {
+      cx.spawn(async (cx) => this.refresh(cx));
+    });
+  }
+
+  async refresh(cx) {
+    if (this.stopped || this.busy) return;
+    if (await this.reload()) cx.notify();
+  }
+
+  // Read, change, write back — always on the file as it is now, so an agent's
+  // edits made a moment ago aren't lost.
+  async update(id, change) {
+    for (let attempt = 0; ; attempt++) {
+      const text = await readTextFile(this.path(id));
+      if (text == null) throw new Error("the task file is gone");
+      const task = parseTask(id, text);
+      change(task);
+      const next = serializeTask(task);
+      if (next === text) return;
+      try {
+        await writeTextFile(this.path(id), next, text);
+        return;
+      } catch (e) {
+        if (attempt >= 2) throw e;
+      }
+    }
+  }
+
+  // Runs a file change, then shows the files as they now are.
+  act(cx, work) {
+    this.busy = true;
+    cx.spawn(async (cx) => {
+      try {
+        await work();
+        this.notice = null;
+      } catch (e) {
+        this.notice = `Couldn't save: ${e?.message ?? e}`;
+      }
+      this.busy = false;
+      await this.reload();
+      cx.notify();
+    });
+  }
+
+  // ---------- дії ----------
+
+  // ---------- проєкти ----------
+
+  // The shown space's name, as a project for new tasks ("~", the home folder, isn't one).
+  spaceProject() {
+    const name = oneLine(spaces().find((s) => s.active)?.name);
+    return name && name !== "~" ? name : "";
+  }
+
+  // Projects the board knows: added ones, the ones its tasks use, and the chosen filter.
+  projects() {
+    const set = new Set([...this.registry.map((p) => p.name), ...this.tasks.map((t) => t.project).filter(Boolean)]);
+    if (this.filter) set.add(this.filter);
+    return [...set].sort((a, b) => a.localeCompare(b));
+  }
+
+  entryFor(name) {
+    const lower = oneLine(name).toLowerCase();
+    return lower ? this.registry.find((p) => p.name.toLowerCase() === lower) ?? null : null;
+  }
+
+  // Read, change, write back board/projects.json, on the file as it is now.
+  async updateRegistry(change) {
+    for (let attempt = 0; ; attempt++) {
+      const text = await readTextFile(this.projectsFile);
+      const list = parseRegistry(text);
+      change(list);
+      const next = serializeRegistry(list);
+      if (next === text) return;
+      try {
+        await writeTextFile(this.projectsFile, next, text);
+        return;
+      } catch (e) {
+        if (attempt >= 2) throw e;
+      }
+    }
+  }
+
+  // "+ Project": the system's folder picker, then a name to confirm (the folder's own by default).
+  // forTask: started from an opened task, which then gets the new project.
+  pickProject(cx, forTask = null) {
+    cx.spawn(async (cx) => {
+      let folder = null;
+      try { folder = await pickFolder({ prompt: "Choose the project's folder" }); } catch {}
+      if (!folder) return;
+      this.newProject = { folder, forTask };
+      this.projectName.set_value(baseName(folder));
+      this.projectName.focus();
+      cx.notify();
+    });
+  }
+
+  confirmProject(cx) {
+    const pending = this.newProject;
+    const typed = oneLine(this.projectName.value());
+    if (!pending || !typed) return;
+    this.newProject = null;
+    // An existing project with that name gets the new folder.
+    const name = this.entryFor(typed)?.name ?? typed;
+    this.act(cx, () => this.updateRegistry((list) => {
+      const at = list.findIndex((p) => p.name.toLowerCase() === name.toLowerCase());
+      if (at >= 0) list[at].folder = pending.folder;
+      else list.push({ name, folder: pending.folder });
+    }));
+    if (pending.forTask && this.open === pending.forTask) {
+      // From an opened task: it goes into that project.
+      this.projectInput.set_value(name);
+      this.saveDetail(cx);
+      cx.notify();
+    } else this.setFilter(name, cx);
+  }
+
+  // A different folder for a project (adds it to the list if it was only a task label).
+  changeFolder(name, cx) {
+    cx.spawn(async (cx) => {
+      let folder = null;
+      try { folder = await pickFolder({ prompt: `Choose the folder of ${name}` }); } catch {}
+      if (!folder) return;
+      this.act(cx, () => this.updateRegistry((list) => {
+        const at = list.findIndex((p) => p.name.toLowerCase() === name.toLowerCase());
+        if (at >= 0) list[at].folder = folder;
+        else list.push({ name, folder });
+      }));
+    });
+  }
+
+  // Takes a project off the list; its tasks stay, with their label.
+  removeProject(name, cx) {
+    this.armed = null;
+    this.act(cx, () => this.updateRegistry((list) => {
+      const at = list.findIndex((p) => p.name.toLowerCase() === name.toLowerCase());
+      if (at >= 0) list.splice(at, 1);
+    }));
+    if (!this.tasks.some((t) => t.project === name)) this.setFilter(null, cx);
+  }
+
+  visible() {
+    return this.filter == null ? this.tasks : this.tasks.filter((t) => t.project === this.filter);
+  }
+
+  setFilter(value, cx) {
+    this.filter = value;
+    try {
+      if (value == null) localStorage.removeItem("filter");
+      else localStorage.setItem("filter", JSON.stringify(value));
+    } catch {}
+    this.armed = null;
+    cx.notify();
+  }
+
+  // ---------- дії над задачами ----------
+
+  add(cx) {
+    const title = oneLine(this.newInput.value());
+    if (!title) return;
+    this.newInput.set_value("");
+    const project = this.filter != null ? this.filter : this.spaceProject();
+    const task = { id: newId(), title, project, column: "todo", created: Date.now(), description: "", progress: "", extra: [] };
+    this.tasks.push(task);
+    this.files.set(task.id, fileNameOf(task));
+    cx.notify();
+    this.act(cx, async () => {
+      await fs.mkdir(this.tasksDir, { recursive: true });
+      await writeTextFile(this.path(task.id), serializeTask(task), null);
+    });
+  }
+
+  setColumn(task, column, cx) {
+    if (!COLUMN_IDS.includes(column) || task.column === column) return;
+    task.column = column; // одразу на екрані; файл слідом
+    cx.notify();
+    this.act(cx, () => this.update(task.id, (t) => { t.column = column; }));
+  }
+
+  remove(task, cx) {
+    this.armed = null;
+    this.tasks = this.tasks.filter((t) => t.id !== task.id);
+    if (this.open === task.id) { this.open = null; this.base = null; }
+    cx.notify();
+    this.act(cx, () => fs.unlink(this.path(task.id)));
+  }
+
+  // Archive: the file moves to board/archive/ (out of the board, not gone). Moving it back
+  // into board/tasks/ brings the task back.
+  async moveToArchive(id) {
+    const from = this.path(id);
+    const text = await readTextFile(from);
+    if (text == null) return;
+    const dir = `${this.dir}/archive`;
+    await fs.mkdir(dir, { recursive: true });
+    const to = `${dir}/${this.files.get(id) ?? `${id}.md`}`;
+    await writeTextFile(to, text, await readTextFile(to));
+    await fs.unlink(from);
+  }
+
+  archive(task, cx) {
+    this.armed = null;
+    this.tasks = this.tasks.filter((t) => t.id !== task.id);
+    if (this.open === task.id) { this.open = null; this.base = null; }
+    cx.notify();
+    this.act(cx, () => this.moveToArchive(task.id));
+  }
+
+  // Only what the filter shows: archiving one project's Done keeps the others'.
+  archiveDone(cx) {
+    this.armed = null;
+    const gone = this.visible().filter((t) => t.column === "done");
+    this.tasks = this.tasks.filter((t) => !gone.includes(t));
+    cx.notify();
+    this.act(cx, async () => { for (const t of gone) await this.moveToArchive(t.id); });
+  }
+
+  // Destructive buttons ask with a second click (within 3 seconds).
+  arm(key, cx) {
+    this.armed = key;
+    cx.timer.after(3000, (cx) => { if (this.armed === key) { this.armed = null; cx.notify(); } });
+    cx.notify();
+  }
+
+  // ---------- почати задачу агентом ----------
+
+  // Where "Start with…" opens a session: an open space named like the task's project (the
+  // shown one first), else one open in the project's saved folder, else a new space there.
+  // Null when the task has no project or the board doesn't know its folder.
+  startTarget(task) {
+    const project = oneLine(task.project);
+    if (!project) return null;
+    const pick = (list) => list.find((s) => s.active) ?? list[0] ?? null;
+    const named = pick(spaces().filter((s) => oneLine(s.name).toLowerCase() === project.toLowerCase()));
+    if (named) return { space: named };
+    const entry = this.entryFor(project);
+    if (!entry?.folder) return null;
+    const there = pick(spaces().filter((s) => !s.machine && sameFolder(s.folder, entry.folder)));
+    if (there) return { space: there };
+    return { create: { name: entry.name, folder: entry.folder } };
+  }
+
+  openStartMenu(task, target) {
+    const space = target.space ?? null;
+    const machine = space?.machine ?? null;
+    const cached = (shared(KNOWN)?.[machine ?? ""] ?? []).filter((a) => a.installed).length;
+    openOverlay({
+      mod: "board",
+      kind: "popup",
+      width: 260,
+      height: 44 + Math.max(2, cached) * 31,
+      props: {
+        startMenu: {
+          id: task.id,
+          title: task.title,
+          file: this.path(task.id),
+          space: space?.id ?? null,
+          spaceName: space ? space.name : target.create.name,
+          folder: space ? space.folder || null : target.create.folder,
+          machine,
+          create: !space,
+        },
+      },
+    });
+  }
+
+  initStartMenu(cx) {
+    // Second step: the chosen agent's models.
+    if (props().startMenu.agent) return this.initModelMenu(cx);
+    const where = props().startMenu.machine ?? "";
+    this.choices = shared(KNOWN)?.[where] ?? [];
+    cx.spawn(async (cx) => {
+      try {
+        this.choices = await knownAgents({ on: props().startMenu.machine });
+        setShared(KNOWN, { ...shared(KNOWN), [where]: this.choices });
+      } catch { this.failed = true; }
+      cx.notify();
+    });
+  }
+
+  // An agent picked: agents with models to choose from get a second popup, the rest start now.
+  pickAgent(agent, cx) {
+    if (!MODEL_AGENTS.has(agent.key)) return this.startWith(agent, null, cx);
+    const { key, name, run: argv, icon, tint } = agent;
+    openOverlay({
+      mod: "board",
+      kind: "popup",
+      width: 340,
+      height: 460,
+      props: { startMenu: { ...props().startMenu, agent: { key, name, run: argv, icon, tint } } },
+    });
+    closeOverlay(props().overlay);
+  }
+
+  initModelMenu(cx) {
+    const key = props().startMenu.agent.key;
+    this.models = shared(MODEL_LISTS)?.[key] ?? (key === "claude" ? CLAUDE_MODELS : []);
+    this.modelSearch = InputState.new({ placeholder: "Search models…" });
+    this.modelSearch.on("change", (_e, cx) => cx.notify());
+    this.modelSearch.on("submit", (_e, cx) => {
+      const first = this.matchingModels()[0];
+      if (first) this.chooseModel(first.id, cx);
+    });
+    this.modelSearch.focus();
+    if (checking()) return;
+    // The list can change (new models, new providers): refresh it, show the saved one meanwhile.
+    cx.spawn(async (cx) => {
+      try {
+        const fresh = await loadModels(key);
+        if (fresh.length) {
+          this.models = fresh;
+          setShared(MODEL_LISTS, { ...(shared(MODEL_LISTS) ?? {}), [key]: fresh });
+        }
+      } catch {
+        this.modelsFailed = true;
+      }
+      this.modelsLoaded = true;
+      cx.notify();
+    });
+  }
+
+  matchingModels() {
+    const words = oneLine(this.modelSearch?.value()).toLowerCase().split(" ").filter(Boolean);
+    return (this.models ?? []).filter((m) => {
+      const text = `${m.group} ${m.id} ${m.name}`.toLowerCase();
+      return words.every((w) => text.includes(w));
+    });
+  }
+
+  chooseModel(model, cx) {
+    const agent = props().startMenu.agent;
+    setShared(LAST_MODEL, { ...(shared(LAST_MODEL) ?? {}), [agent.key]: model ?? "" });
+    this.startWith(agent, model, cx);
+  }
+
+  modelMenu(t) {
+    const agent = props().startMenu.agent;
+    const last = shared(LAST_MODEL)?.[agent.key] || null;
+    const list = this.matchingModels();
+    const searching = Boolean(oneLine(this.modelSearch?.value()));
+    const row = (id, label, hint, model) => h_flex().id(id).h(28).px(8).gap(8).rounded(6).flex_none().items_center()
+      .text_color(t.foreground).cursor_pointer().hover((el) => el.bg(t.hover))
+      .on_click((_e, cx) => this.chooseModel(model, cx))
+      .child(div().flex_1().min_w(0).truncate().child(label))
+      .when(Boolean(hint), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(hint)));
+    const rows = [];
+    if (!searching) {
+      rows.push(row("model-default", "Default", "as the agent is set up", null));
+      const lastModel = last && (this.models ?? []).find((m) => m.id === last);
+      if (last) rows.push(row("model-last", lastModel?.name ?? last, "last used", last));
+    }
+    let group = null;
+    for (const m of list) {
+      if (m.group !== group) {
+        group = m.group;
+        rows.push(div().px(8).pt(8).pb(2).flex_none().text_size(11).font_medium().text_color(t.dim).child(group));
+      }
+      rows.push(row(`model-${m.group}-${m.id}`, m.name, m.name !== m.id ? m.id : null, m.id));
+    }
+    return v_flex().w_full().p(5).gap(4).bg(t.popover).text_size(12.8)
+      .child(h_flex().px(8).pt(4).gap(8).items_center()
+        .child(agentIcon(agent, 14, t.foreground))
+        .child(div().flex_1().truncate().text_size(11).text_color(t.dim).child(`${agent.name}: which model?`)))
+      .child(Input.new(this.modelSearch).w_full().h(30).px(8).rounded(6).border_1().border_color(t.input)
+        .bg(t.background).text_size(12.5).text_color(t.foreground))
+      .child(v_flex().id("model-list").w_full().max_h(370).overflow_y_scrollbar().children(rows))
+      .when(list.length === 0, (el) => el.child(div().px(8).py(6).text_size(11.5).text_color(t.dim).whitespace_normal()
+        .child(searching ? "No model matches." : this.modelsFailed ? "Couldn't get the model list; Default still works."
+          : this.modelsLoaded ? "No models listed." : "Getting the model list…")));
+  }
+
+  // Opens a new tab in the project's space with the chosen agent (and model), hands it the
+  // task, and moves the task to In progress.
+  startWith(agent, model, cx) {
+    if (this.starting) return;
+    this.starting = model ? `Starting ${agent.name} (${model})…` : `Starting ${agent.name}…`;
+    cx.notify();
+    const m = props().startMenu;
+    const overlay = props().overlay;
+    cx.spawn(async (cx) => {
+      // The file as it's named now (a title edited a moment ago may have renamed it).
+      const dir = `${appHome()}/board/tasks`;
+      let file = m.file;
+      try {
+        const name = (await fs.readdir(dir)).map((n) => String(n).split(/[\\/]/).pop()).find((n) => idOf(n) === m.id);
+        if (name) file = `${dir}/${name}`;
+      } catch {}
+      // In progress first: from then on the file keeps the name the agent is given.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const text = await readTextFile(file);
+        if (text == null) break;
+        const task = parseTask(m.id, text);
+        if (task.column === "doing") break;
+        task.column = "doing";
+        try {
+          await writeTextFile(file, serializeTask(task), text);
+          break;
+        } catch {}
+      }
+      const tab = m.title.length > 30 ? `${m.title.slice(0, 30)}…` : m.title;
+      const message = startMessage(shownPath(file));
+      const direct = TASK_AS_ARGUMENT.has(agent.key);
+      const extra = direct ? { task: message } : {};
+      const before = new Set(panes().map((p) => p.terminal).filter(Boolean));
+      const argv = argvWithModel(agent, model);
+      // A project not open in Herdr yet: a new space in its folder, named like the project.
+      if (m.create) run("space.new", { name: m.spaceName, folder: m.folder, tab, argv, ...extra, machine: "" });
+      else run("tab.new", { space: m.space, ...(m.folder ? { folder: m.folder } : {}), name: tab, argv, ...extra });
+      const terminal = await waitUntil(cx, () => panes().find((p) => p.terminal && !before.has(p.terminal))?.terminal, 10000);
+      // The task remembers its agent: the board shows how it's doing and goes to it.
+      if (terminal) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const text = await readTextFile(file);
+          if (text == null) break;
+          const task = parseTask(m.id, text);
+          task.agent = terminal;
+          try {
+            await writeTextFile(file, serializeTask(task), text);
+            break;
+          } catch {}
+        }
+      }
+      if (!direct) {
+        // Typed in once the agent is up and says it's idle (Herdr's own send, Enter included).
+        let sent = false;
+        if (terminal && (await waitUntil(cx, () => agents().some((a) => a.address === terminal && a.status === "idle"), 60000))) {
+          try { sent = (await hc(["send", terminal, message])).code === 0; } catch {}
+        }
+        if (!sent) {
+          notify({
+            title: `${agent.name} didn't get the task`,
+            body: `Paste this to it: ${message}`,
+            level: "warning",
+            timeout: 20000,
+          });
+        }
+      }
+      // Closing the popup ends this copy's work, so it goes last.
+      closeOverlay(overlay);
+    });
+  }
+
+  startMenu(t) {
+    const m = props().startMenu;
+    const installed = (this.choices ?? []).filter((a) => a.installed && !HIDDEN_AGENTS.has(a.key));
+    if (!this.starting && m.agent) return this.modelMenu(t);
+    if (this.starting) {
+      return v_flex().w_full().p(10).gap(4).bg(t.popover).text_size(12.8)
+        .child(h_flex().gap(8).items_center()
+          .child(svg("mods/workspace-chrome/spinner.svg").size(13).flex_none().text_color(t.working).spin(900))
+          .child(div().child(this.starting)))
+        .child(div().text_size(11).text_color(t.dim).whitespace_normal().child("The task is sent as soon as it's ready."));
+    }
+    return v_flex().w_full().p(5).bg(t.popover).text_size(12.8)
+      .child(div().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).truncate()
+        .child(m.create ? `New space for ${m.spaceName}, with` : `Start in ${m.spaceName} with`))
+      .children(installed.map((a) => h_flex().id(`start-${a.key ?? a.name}`).h(31).px(8).gap(9).rounded(7).flex_none()
+        .items_center().text_color(t.foreground).cursor_pointer()
+        .hover((el) => el.bg(t.hover))
+        .on_click((_e, cx) => this.pickAgent(a, cx))
+        .when(MODEL_AGENTS.has(a.key), (el) => el.child(svg("mods/board/chevron-right.svg").size(12).flex_none().text_color(t.dim)))
+        .child(agentIcon(a, 14, t.foreground))
+        .child(div().flex_1().truncate().child(a.name))))
+      .when(installed.length === 0, (el) => el.child(div().px(8).py(6).text_size(11.5).text_color(t.dim)
+        .child(this.failed ? "Could not check installed agents" : "Checking installed agents…")));
+  }
+
+  // The "Start with…" button; off while the board can't tell where the project lives.
+  startButton(task, t) {
+    const target = this.startTarget(task);
+    const why = !oneLine(task.project)
+      ? "Give the task a project first"
+      : `No open space or saved folder for "${task.project}": set its folder with + Project`;
+    return h_flex().id("start-with").h(26).px(10).gap(6).flex_none().items_center().rounded(6).text_size(12).font_medium()
+      .when(Boolean(target), (el) => el.bg(t.solid).text_color(t.solid_foreground).cursor_pointer()
+        .hover((s) => s.opacity(0.88))
+        .tooltip(target?.create ? `Opens a new space in ${target.create.folder}` : `Opens a new tab in ${target?.space?.name ?? ""}`)
+        .on_click((_e, cx) => { cx.stop_propagation(); this.saveDetail(cx); this.openStartMenu(task, target); }))
+      .when(!target, (el) => el.bg(t.raised).text_color(t.dim).tooltip(why))
+      .child("Start with…")
+      .child(svg("mods/workspace-chrome/chevron-down.svg").size(12));
+  }
+
+  copyLink(task, cx) {
+    cx.write_to_clipboard(`Herdr task: ${this.displayPath(task.id)}`);
+    notify({
+      title: "Task link copied",
+      body: "Paste it to an agent: it reads the task and moves it to In progress when it starts.",
+      level: "success",
+      timeout: 3000,
+    });
+  }
+
+  openDetail(task, cx) {
+    this.open = task.id;
+    this.base = { title: task.title, project: task.project, description: task.description, progress: task.progress };
+    this.titleInput.set_value(task.title);
+    this.projectInput.set_value(task.project);
+    this.descInput.set_value(task.description);
+    this.progressInput.set_value(task.progress);
+    this.progressEditing = false;
+    this.armed = null;
+    this.notice = null;
+    cx.notify();
+  }
+
+  closeDetail(cx) {
+    this.saveDetail(cx);
+    if (this.newProject?.forTask) this.newProject = null;
+    this.progressEditing = false;
+    this.open = null;
+    this.base = null;
+    this.handle.focus();
+    cx.notify();
+  }
+
+  // Saves only the fields the person changed, onto the file as it is now:
+  // an agent's column change or notes made meanwhile stay.
+  saveDetail(cx) {
+    const id = this.open;
+    if (!id || !this.base) return;
+    const title = oneLine(this.titleInput.value());
+    const project = oneLine(this.projectInput.value());
+    const description = cleanText(this.descInput.value());
+    const progress = cleanText(this.progressInput.value());
+    const editedTitle = Boolean(title) && title !== this.base.title;
+    const editedProject = project !== this.base.project;
+    const editedDesc = description !== this.base.description;
+    const editedProgress = progress !== this.base.progress;
+    if (!editedTitle && !editedProject && !editedDesc && !editedProgress) return;
+    // The progress as it was when the person started changing it: what an agent added since is kept.
+    const progressWas = this.base.progress;
+    if (editedTitle) this.base.title = title;
+    if (editedProject) this.base.project = project;
+    if (editedDesc) this.base.description = description;
+    if (editedProgress) this.base.progress = progress;
+    const local = this.tasks.find((t) => t.id === id);
+    if (local) {
+      if (editedTitle) local.title = title;
+      if (editedProject) local.project = project;
+      if (editedDesc) local.description = description;
+      if (editedProgress) local.progress = progress;
+    }
+    this.act(cx, async () => {
+      await this.update(id, (t) => {
+        if (editedTitle) t.title = title;
+        if (editedProject) t.project = project;
+        if (editedDesc) t.description = description;
+        if (editedProgress) {
+          // An agent appended to the progress while the person edited it: their edit, then its new lines.
+          const added = t.progress !== progressWas && t.progress.startsWith(progressWas) ? t.progress.slice(progressWas.length) : "";
+          t.progress = added.trim() ? cleanText(`${progress}\n\n${cleanText(added)}`) : progress;
+        }
+      });
+      // A new title or project renames the file (only while the task is in To do).
+      if (editedTitle || editedProject) await this.rename(id);
+    });
+  }
+
+  // Outside changes (an agent's notes) flow into the fields the person hasn't touched.
+  syncDetail() {
+    const task = this.tasks.find((t) => t.id === this.open);
+    if (!task) {
+      this.open = null;
+      this.base = null;
+      this.notice = "That task was deleted.";
+      return;
+    }
+    if (task.title !== this.base.title && oneLine(this.titleInput.value()) === this.base.title) {
+      this.titleInput.set_value(task.title);
+      this.base.title = task.title;
+    }
+    if (task.project !== this.base.project && oneLine(this.projectInput.value()) === this.base.project) {
+      this.projectInput.set_value(task.project);
+      this.base.project = task.project;
+    }
+    if (task.description !== this.base.description && cleanText(this.descInput.value()) === this.base.description) {
+      this.descInput.set_value(task.description);
+      this.base.description = task.description;
+    }
+    if (task.progress !== this.base.progress && cleanText(this.progressInput.value()) === this.base.progress) {
+      this.progressInput.set_value(task.progress);
+      this.base.progress = task.progress;
+    }
+  }
+
+  // "Edit": the progress becomes a text field (with what the file says now, if untouched).
+  editProgress(task, cx) {
+    if (cleanText(this.progressInput.value()) === this.base?.progress && task.progress !== this.base.progress) {
+      this.progressInput.set_value(task.progress);
+      this.base.progress = task.progress;
+    }
+    this.progressEditing = true;
+    this.progressInput.focus();
+    cx.notify();
+  }
+
+  // "Done editing": saved, and shown as formatted text again.
+  stopEditingProgress(cx) {
+    this.saveDetail(cx);
+    this.progressEditing = false;
+    this.progressInput.blur();
+    this.handle.focus();
+    cx.notify();
+  }
+
+  // A link in an agent's progress or result: web pages in the browser, files with their app.
+  // A relative path is looked up in the task's project folder.
+  openLink(url, task, cx) {
+    this.linkAt = Date.now();
+    const u = String(url ?? "").trim();
+    if (/^https?:\/\//i.test(u)) return cx.open_url(u);
+    let p = u.replace(/^file:\/\/(?:localhost)?/i, "");
+    try { p = decodeURIComponent(p); } catch {}
+    p = p.replace(/#L?\d+(?:-L?\d+)?$/i, "");
+    if (/^\/[A-Za-z]:[\\/]/.test(p)) p = p.slice(1);
+    if (p.startsWith("~")) p = home() + p.slice(1);
+    // Some other kind of link (mailto:, vscode://): not a file.
+    if (!p || (!/^[A-Za-z]:[\\/]/.test(p) && /^[a-z][a-z0-9+.-]+:/i.test(p))) {
+      notify({ title: "Can't open that link", body: u, level: "warning", timeout: 4000 });
+      return;
+    }
+    if (!/^[A-Za-z]:[\\/]/.test(p) && !p.startsWith("/") && !p.startsWith("\\\\")) {
+      const folder = this.entryFor(task?.project)?.folder
+        || spaces().find((s) => oneLine(s.name).toLowerCase() === oneLine(task?.project).toLowerCase())?.folder;
+      if (!folder) {
+        notify({ title: "Can't open that file", body: `${p}: no folder known for this task's project.`, level: "warning", timeout: 5000 });
+        return;
+      }
+      p = `${folder.replace(/[\\/]+$/, "")}/${p}`;
+    }
+    const path = shownPath(p);
+    cx.spawn(async () => {
+      let ok = false;
+      try {
+        // Documents open with their app; anything else (a script, a program) is only shown in its
+        // folder: a click on an agent's link must never run something.
+        const doc = DOC_EXT.test(path);
+        if (onWindows()) {
+          // The path goes in as a quoted literal: nothing in it runs.
+          const literal = `'${path.replace(/'/g, "''")}'`;
+          const r = await exec("pwsh", ["-NoLogo", "-NoProfile", "-Command",
+            `$p = ${literal}; if (Test-Path -LiteralPath $p -PathType Container) { Invoke-Item -LiteralPath $p } ` +
+            `elseif (Test-Path -LiteralPath $p) { ${doc ? "Invoke-Item -LiteralPath $p" : "explorer.exe \"/select,$p\"; exit 0"} } else { exit 3 }`],
+            { timeout: 20000 });
+          ok = r.code === 0;
+        } else {
+          const mac = window()?.platform === "macos";
+          const r = doc || !mac
+            ? await exec(mac ? "open" : "xdg-open", [doc ? path : path.replace(/\/[^/]*$/, "") || "/"], { timeout: 20000 })
+            : await exec("open", ["-R", path], { timeout: 20000 });
+          ok = r.code === 0;
+        }
+      } catch {}
+      if (!ok) notify({ title: "Couldn't open the file", body: path, level: "warning", timeout: 5000 });
+    });
+  }
+
+  // "5/7": the progress's ticked checkboxes out of all.
+  checkBadge(c, t, id) {
+    const all = c.done === c.total;
+    const color = all ? t.done : t.muted;
+    return h_flex().id(id).flex_none().h(18).px(6).gap(4).rounded(4).bg(all ? t.done + "1f" : t.hover)
+      .text_size(11).font_medium().text_color(color).items_center()
+      .tooltip(`${c.done} of ${c.total} steps in Progress ticked`)
+      .child(svg("mods/board/check.svg").size(11).flex_none())
+      .child(`${c.done}/${c.total}`);
+  }
+
+  // Formatted Markdown: headings, checkboxes, lists, clickable links. HTML shows as text
+  // (agents write things like <id> in prose).
+  markdown(id, text, task) {
+    return TextView.markdown(id, text).w_full().raw_html(false)
+      .on_link_click((url, cx) => this.openLink(url, task, cx));
+  }
+
+  // The agent's "### Result" block, in Review's color.
+  resultBox(text, task, t, id, { muted = false } = {}) {
+    const c = muted ? t.muted : reviewColor(t);
+    return v_flex().w_full().gap(3).px(8).py(6).rounded(6).bg(c + "1a")
+      .child(div().text_size(10).font_semibold().text_color(c).child("RESULT"))
+      .child(div().w_full().text_size(12).text_color(muted ? t.muted : t.foreground).child(this.markdown(id, text, task)));
+  }
+
+  key(e, cx) {
+    // Esc closes the new-project form first (on the board or in an opened task).
+    if (e.key === "escape" && this.newProject && (!this.open || this.newProject.forTask === this.open)) {
+      this.newProject = null;
+      cx.stop_propagation();
+      cx.notify();
+      return;
+    }
+    if (e.key === "escape" && this.open) {
+      this.closeDetail(cx);
+      cx.stop_propagation();
+      return;
+    }
+    // Board keys: only while the board itself has the keyboard (not a text field), no modifiers.
+    const mods = e.modifiers ?? {};
+    if (this.open || !this.handle.is_focused() || mods.control || mods.alt || mods.platform) return;
+    const task = this.tasks.find((x) => x.id === this.sel);
+    const k = e.key;
+    if (k === "j" || k === "down") this.moveSel(1, cx);
+    else if (k === "k" || k === "up") this.moveSel(-1, cx);
+    else if (k === "f") this.setFocusMode(!this.focusMode, cx);
+    else if (k === "escape" && this.focusMode) this.setFocusMode(false, cx);
+    else if (k === "enter" && task) {
+      if (task.agent && task.column !== "done") this.goToAgent(task, cx);
+      else this.openDetail(task, cx);
+    } else if (k === "o" && task) this.openDetail(task, cx);
+    else return;
+    cx.stop_propagation();
+  }
+
+  // ---------- вигляд ----------
+
+  iconButton(id, icon, t, hoverColor, action, tip) {
+    return div().id(id).size(26).flex().flex_none().items_center().justify_center().rounded(6)
+      .text_color(t.dim).cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(hoverColor ?? t.foreground))
+      .when(Boolean(tip), (el) => el.tooltip(tip))
+      .on_click((_e, cx) => { cx.stop_propagation(); action(cx); })
+      .child(svg(`mods/board/${icon}.svg`).size(14));
+  }
+
+  pillButton(id, icon, label, t, action) {
+    return h_flex().id(id).h(26).px(9).gap(5).flex_none().items_center().rounded(6)
+      .border_1().border_color(t.border).text_size(12).text_color(t.muted).cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click((_e, cx) => { cx.stop_propagation(); action(cx); })
+      .child(svg(`mods/board/${icon}.svg`).size(13))
+      .child(label);
+  }
+
+  badge(text, t) {
+    return div().flex_none().max_w(160).h(18).px(6).rounded(4).bg(t.hover).text_size(11).text_color(t.muted)
+      .flex().items_center().child(div().min_w(0).truncate().child(text));
+  }
+
+  // A round filter chip; `color`: a project's dot, `alert`: a yellow dot (someone there needs you).
+  chip(id, label, count, on, t, action, { color = null, alert = false } = {}) {
+    return h_flex().id(id).h(26).px(10).gap(6).flex_none().items_center().rounded(13).border_1()
+      .border_color(on ? t.accent : t.border).when(on, (el) => el.bg(t.selected))
+      .text_size(12).text_color(on ? t.foreground : t.muted).cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click((_e, cx) => { cx.stop_propagation(); action(cx); })
+      .when(Boolean(color), (el) => el.child(div().size(7).flex_none().rounded(4).bg(color)))
+      .child(label)
+      .when(count != null, (el) => el.child(div().text_color(t.dim).child(String(count))))
+      .when(alert, (el) => el.child(div().size(6).flex_none().rounded(3).bg(t.blocked)));
+  }
+
+  // "Project: All · agent-configs 3 · ... · No project": open tasks in each,
+  // a yellow dot where an agent waits for the person.
+  filterRow(t, states) {
+    const openIn = (p) => this.tasks.filter((x) => x.column !== "done" && (p == null || x.project === p)).length;
+    const waitsIn = (p) => this.tasks.some((x) => (p == null || x.project === p) && this.kindOf(x, states) === "you");
+    const showNone = this.filter === "" || this.tasks.some((x) => !x.project);
+    return h_flex().w_full().gap(6).flex_wrap().items_center().flex_none()
+      .child(div().text_size(12).text_color(t.dim).child("Project:"))
+      .child(this.chip("f-all", "All", openIn(null), this.filter == null, t, (cx) => this.setFilter(null, cx), { alert: waitsIn(null) }))
+      .children(this.projects().map((p) => this.chip(`f-p-${p}`, p, openIn(p), this.filter === p, t, (cx) => this.setFilter(p, cx),
+        { color: projectColor(p, t), alert: waitsIn(p) })))
+      .when(showNone, (el) => el.child(this.chip("f-none", "No project", openIn(""), this.filter === "", t, (cx) => this.setFilter("", cx), { alert: waitsIn("") })))
+      .child(this.chip("f-add", "+ Project", null, false, t, (cx) => this.pickProject(cx)));
+  }
+
+  // After "+ Project" picked a folder: confirm (or change) the name.
+  newProjectRow(t) {
+    return v_flex().w_full().gap(6).p(8).flex_none().rounded(8).border_1().border_color(t.accent)
+      .child(h_flex().w_full().gap(6).items_center()
+        .child(div().flex_none().text_size(12).font_medium().child("New project"))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(shownPath(this.newProject.folder))))
+      .child(h_flex().w_full().gap(6).items_center()
+        .child(Input.new(this.projectName).flex_1().min_w(0).h(30).px(8).rounded(6).border_1().border_color(t.input)
+          .bg(t.background).text_size(13).text_color(t.foreground))
+        .child(this.pillButton("project-add", "check", "Add", t, (cx) => this.confirmProject(cx)))
+        .child(this.iconButton("project-cancel", "x", t, null, (cx) => { this.newProject = null; cx.notify(); }, "Cancel")));
+  }
+
+  // Under the filter, for the chosen project: its folder, and changing or removing it.
+  projectInfo(t) {
+    const name = this.filter;
+    const entry = this.entryFor(name);
+    const armed = this.armed === "remove-project";
+    const link = (id, label, color, action) => div().id(id).flex_none().text_size(11.5).text_color(color).cursor_pointer()
+      .hover((s) => s.text_color(t.foreground))
+      .on_click((_e, cx) => { cx.stop_propagation(); action(cx); })
+      .child(label);
+    return h_flex().w_full().gap(10).items_center().flex_none()
+      .child(svg("mods/workspace-chrome/folder.svg").size(12).flex_none().text_color(t.dim))
+      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim)
+        .child(entry?.folder ? shownPath(entry.folder) : "No folder saved for this project"))
+      .child(link("project-folder", entry?.folder ? "Change folder" : "Set folder", t.muted, (cx) => this.changeFolder(name, cx)))
+      .when(Boolean(entry), (el) => el.child(link("project-remove", armed ? "Remove from the list?" : "Remove",
+        armed ? t.blocked : t.dim, (cx) => (armed ? this.removeProject(entry.name, cx) : this.arm("remove-project", cx)))));
+  }
+
+  deleteButton(task, t, id) {
+    if (this.armed !== `del-${task.id}`) {
+      return this.iconButton(id, "x", t, t.blocked, (cx) => this.arm(`del-${task.id}`, cx), "Delete task");
+    }
+    return h_flex().id(id).h(26).px(8).gap(4).flex_none().items_center().rounded(6)
+      .bg(t.blocked + "26").text_size(12).text_color(t.blocked).cursor_pointer()
+      .on_click((_e, cx) => { cx.stop_propagation(); this.remove(task, cx); })
+      .child(svg("mods/board/x.svg").size(13))
+      .child("Delete?");
+  }
+
+  // A project's name in its color.
+  projectBadge(name, t) {
+    const c = projectColor(name, t);
+    return h_flex().flex_none().max_w(160).h(18).px(6).gap(5).rounded(4).bg(c + "1f").text_size(11).text_color(c)
+      .items_center().child(div().size(6).flex_none().rounded(3).bg(c)).child(div().min_w(0).truncate().child(name));
+  }
+
+  // A card state's color: waits for you, to review, works; null for the rest.
+  kindColor(kind, t) {
+    return kind === "you" ? t.blocked : kind === "review" || kind === "check" ? reviewColor(t) : kind === "working" ? t.working : null;
+  }
+
+  // The agent's line on a card or in an opened task: icon, what it's doing, for how long.
+  // `shown`: the card's state (a task in Review shows "review it" whatever its agent's own word).
+  agentLine(state, t, shown = null) {
+    const kind = state.kind === "gone" ? "gone" : shown ?? state.kind;
+    const color = this.kindColor(kind, t) ?? t.dim;
+    const word = kind === "gone" ? (state.status === "exited" ? "agent exited" : STATE_TEXT.gone) : STATE_TEXT[kind];
+    const time = state.since && kind !== "gone" ? dur(Date.now() - state.since) : null;
+    return h_flex().w_full().gap(6).items_center().text_size(11.5)
+      .child(state.program?.icon ? agentIcon(state.program, 13, t.muted) : svg("mods/board/terminal.svg").size(13).flex_none().text_color(t.dim))
+      .when(kind === "working", (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
+      .when(kind === "you", (el) => el.child(div().size(7).flex_none().rounded(4).bg(t.blocked)
+        .loop("opacity", { from: 0.35, to: 1, period: 1200 })))
+      .child(div().flex_none().text_color(color).font_medium().child(time ? `${word} · ${time}` : word))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(state.address));
+  }
+
+  // What the agent asks, read off its screen.
+  askBox(state, t) {
+    const q = this.asks[state.address];
+    return v_flex().w_full().gap(2).px(8).py(6).rounded(6).bg(t.blocked + "1a")
+      .child(div().text_size(10).font_semibold().text_color(t.blocked).child("ASKS YOU"))
+      .child(div().w_full().whitespace_normal().text_size(12).text_color(t.foreground)
+        .child(q || "It waits for your answer: open its terminal to see what it asks."));
+  }
+
+  // "Answer" (it waits for you) or a terminal icon (go to it).
+  agentButton(task, state, t, id) {
+    if (!state || state.status === "gone") return null;
+    if (state.kind === "you") {
+      return h_flex().id(id).h(26).px(9).gap(5).flex_none().items_center().rounded(6)
+        .bg(t.blocked).text_color(t.background).text_size(12).font_medium().cursor_pointer()
+        .hover((s) => s.opacity(0.88))
+        .tooltip("Show its terminal beside the board")
+        .on_click((_e, cx) => { cx.stop_propagation(); this.sel = task.id; this.goToAgent(task, cx); })
+        .child(svg("mods/board/reply.svg").size(13))
+        .child("Answer");
+    }
+    return this.iconButton(id, "terminal", t, null, (cx) => { this.sel = task.id; this.goToAgent(task, cx); }, "Go to agent");
+  }
+
+  archiveButton(task, t, id) {
+    if (this.armed !== `arch-${task.id}`) {
+      return this.iconButton(id, "archive", t, null, (cx) => this.arm(`arch-${task.id}`, cx), "Archive (moves the file to board/archive)");
+    }
+    return h_flex().id(id).h(26).px(8).gap(4).flex_none().items_center().rounded(6)
+      .bg(t.hover).text_size(12).text_color(t.foreground).cursor_pointer()
+      .on_click((_e, cx) => { cx.stop_propagation(); this.archive(task, cx); })
+      .child(svg("mods/board/archive.svg").size(13))
+      .child("Archive?");
+  }
+
+  card(task, col, t, states) {
+    const ci = COLUMN_IDS.indexOf(col.id);
+    const done = col.id === "done";
+    const state = states.get(task.id) ?? null;
+    const kind = this.kindOf(task, states);
+    const preview = oneLine(task.description);
+    const lastProgress = oneLine((task.progress ?? "").split("\n").filter((l) => l.trim()).pop() ?? "")
+      .replace(/^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/, "").replace(/^#+\s+/, "");
+    // In Review (and Done) the card shows the agent's "### Result" block instead.
+    const result = col.id === "review" || done ? resultOf(task.progress) : "";
+    const count = checkCount(task.progress);
+    // A solid button: the move that's next for the person.
+    const solid = (label, icon, color, column) => h_flex().id(`fwd-${task.id}`).h(26).px(9).gap(5).flex_none().items_center()
+      .rounded(6).bg(color).text_color(t.background).text_size(12).font_medium().cursor_pointer()
+      .hover((s) => s.opacity(0.88))
+      .on_click((_e, cx) => { cx.stop_propagation(); this.setColumn(task, column, cx); })
+      .child(svg(`mods/board/${icon}.svg`).size(13)).child(label);
+    const forward = col.id === "todo"
+      ? this.pillButton(`fwd-${task.id}`, "chevron-right", "Start", t, (cx) => this.setColumn(task, "doing", cx))
+      : col.id === "doing"
+        // The agent stopped: its result goes to review.
+        ? (kind === "check" ? solid("Review", "chevron-right", reviewColor(t), "review")
+          : this.pillButton(`fwd-${task.id}`, "chevron-right", "Review", t, (cx) => this.setColumn(task, "review", cx)))
+        : col.id === "review"
+          // Reviewed and accepted: done.
+          ? solid("Done", "check", t.done, "done")
+          : null;
+    const bar = this.kindColor(kind, t);
+    const picked = this.sel === task.id;
+    const faded = this.focusMode && kind !== "you";
+    const content = v_flex().flex_1().min_w(0).gap(6).p(10)
+      .child(div().w_full().whitespace_normal().text_size(13).font_medium()
+        .text_color(done ? t.muted : t.foreground).when(done, (el) => el.line_through())
+        .child(task.title))
+      .when(Boolean(state) && !done, (el) => el.child(this.agentLine(state, t, kind === "review" ? "review" : null)))
+      .when(kind === "you", (el) => el.child(this.askBox(state, t)))
+      .when(Boolean(preview) && kind !== "you" && !result, (el) => el.child(div().w_full().truncate().text_size(12).text_color(t.dim)
+        .child(preview.length > 160 ? `${preview.slice(0, 160)}…` : preview)))
+      // The latest progress line, so the board shows how the work goes.
+      .when(Boolean(lastProgress) && !result, (el) => el.child(div().w_full().truncate().text_size(12).text_color(t.working)
+        .child(`↳ ${lastProgress.length > 160 ? `${lastProgress.slice(0, 160)}…` : lastProgress}`)))
+      // What the agent did and where the result is (its links open from here).
+      .when(Boolean(result) && kind !== "you", (el) => el.child(this.resultBox(shortResult(result), task, t, `result-${task.id}`, { muted: done })))
+      .child(h_flex().w_full().gap(4).items_center().flex_wrap()
+        .when(ci > 0, (el) => el.child(this.iconButton(`back-${task.id}`, "chevron-left", t, null, (cx) => this.setColumn(task, COLUMN_IDS[ci - 1], cx), "Move back")))
+        .when(count.total > 0, (el) => el.child(this.checkBadge(count, t, `count-${task.id}`)))
+        .when(this.filter == null && Boolean(task.project), (el) => el.child(this.projectBadge(task.project, t)))
+        .child(div().flex_1())
+        .when(!done && this.agentButton(task, state, t, `go-${task.id}`) != null, (el) => el.child(this.agentButton(task, state, t, `go-${task.id}`)))
+        .child(this.iconButton(`copy-${task.id}`, "link", t, null, (cx) => this.copyLink(task, cx), "Copy task link for an agent"))
+        .when(done, (el) => el.child(this.archiveButton(task, t, `arch-${task.id}`)))
+        .child(this.deleteButton(task, t, `del-${task.id}`))
+        .when(forward != null, (el) => el.child(forward)));
+    // A flex row (not h_flex, which centers) so the colored bar runs the card's full height.
+    return div().id(`card-${task.id}`).w_full().flex().flex_row().rounded(8).overflow_hidden()
+      .bg(kind === "you" ? t.blocked + "14" : kind === "review" || kind === "check" ? reviewColor(t) + "14" : t.raised)
+      .border_1().border_color(picked ? t.accent : kind === "you" ? t.blocked + "66" : t.border).cursor_pointer()
+      .hover((s) => s.border_color(t.accent))
+      .when(faded, (el) => el.opacity(0.25))
+      .on_click((_e, cx) => {
+        // A click on a link in the card's result opens the link, not the task.
+        if (Date.now() - this.linkAt < 600) return;
+        this.sel = task.id;
+        this.openDetail(task, cx);
+      })
+      .child(div().w(3).flex_none().bg(bar ?? "#00000000"))
+      .child(content);
+  }
+
+  column(col, t, narrow, states) {
+    const items = this.sorted(this.visible().filter((x) => x.column === col.id), states);
+    const cards = items.length
+      ? items.map((task) => this.card(task, col, t, states))
+      : [div().px(6).py(10).text_size(12).text_color(t.dim).child(col.empty)];
+    const clearArmed = this.armed === "clear-done";
+    const waiting = items.filter((x) => this.kindOf(x, states) === "you").length;
+    const toReview = col.id === "review" ? items.filter((x) => this.kindOf(x, states) === "review").length : 0;
+    const header = h_flex().w_full().h(28).gap(8).px(4).items_center().flex_none()
+      .child(div().size(8).flex_none().rounded(4).bg(t[col.dot] ?? t.muted))
+      .child(div().text_size(13).font_semibold().child(col.title))
+      .child(div().text_size(12).text_color(t.dim).child(String(items.length)))
+      .when(waiting > 0, (el) => el.child(div().h(18).px(6).rounded(9).bg(t.blocked).text_color(t.background)
+        .text_size(11).font_semibold().flex().items_center().child(`${waiting} need${waiting === 1 ? "s" : ""} you`)))
+      .when(toReview > 0, (el) => el.child(div().h(18).px(6).rounded(9).bg(reviewColor(t)).text_color(t.background)
+        .text_size(11).font_semibold().flex().items_center().child(`${toReview} to review`)))
+      .child(div().flex_1())
+      .when(col.id === "done" && items.length > 0, (el) => el.child(
+        h_flex().id("clear-done").h(24).px(8).gap(5).items_center().rounded(6).text_size(12)
+          .text_color(clearArmed ? t.foreground : t.dim).when(clearArmed, (el) => el.bg(t.hover))
+          .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => (clearArmed ? this.archiveDone(cx) : this.arm("clear-done", cx)))
+          .child(svg("mods/board/archive.svg").size(12))
+          .child(clearArmed ? `Archive all ${items.length}?` : "Archive all")));
+    const list = v_flex().w_full().gap(6).children(cards);
+    const box = v_flex().gap(8).p(8).rounded(10).bg(t.chrome).border_1().border_color(t.border).min_w(0);
+    return narrow
+      ? box.w_full().child(header).child(list)
+      : box.flex_1().flex_basis(0).min_h(0)
+          .child(header)
+          .child(v_flex().id(`col-${col.id}`).flex_1().min_h(0).overflow_y_scrollbar().child(list));
+  }
+
+  // One task, opened from its card: title, description, where it is.
+  detail(task, t, narrow, states) {
+    const status = h_flex().gap(4).flex_none().children(COLUMNS.map((c) => {
+      const on = c.id === task.column;
+      return h_flex().id(`set-${c.id}`).h(26).px(9).gap(6).flex_none().items_center().rounded(6)
+        .border_1().border_color(on ? t.accent : t.border).when(on, (el) => el.bg(t.selected))
+        .text_size(12).text_color(on ? t.foreground : t.muted).cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => this.setColumn(task, c.id, cx))
+        .child(div().size(7).flex_none().rounded(4).bg(t[c.dot] ?? t.muted))
+        .child(c.title);
+    }));
+    const top = h_flex().w_full().gap(8).items_center().flex_none()
+      .child(this.pillButton("back", "chevron-left", "Board", t, (cx) => this.closeDetail(cx)))
+      .child(div().flex_1())
+      .when(!narrow, (el) => el.child(status))
+      .child(this.startButton(task, t))
+      .child(this.iconButton("copy-open", "link", t, null, (cx) => this.copyLink(task, cx), "Copy task link for an agent"))
+      .child(this.deleteButton(task, t, "del-open"));
+    const label = (s) => div().flex_none().text_size(11.5).font_medium().text_color(t.dim).child(s);
+    // Projects to pick with one click: the board's and the spaces' names.
+    const current = oneLine(this.projectInput.value());
+    const known = new Set(this.projects());
+    for (const s of spaces()) if (oneLine(s.name) && s.name !== "~") known.add(oneLine(s.name));
+    const picks = [...known].filter((p) => p !== current).sort((a, b) => a.localeCompare(b)).slice(0, 12);
+    // Progress: formatted, as the file says now; a text field only after "Edit".
+    const progress = task.progress ?? "";
+    const result = resultOf(progress);
+    const count = checkCount(progress);
+    const progressHead = h_flex().w_full().gap(8).items_center().flex_none()
+      .child(label("Progress"))
+      .when(count.total > 0, (el) => el.child(this.checkBadge(count, t, "count-open")))
+      .child(div().flex_1())
+      .child(this.progressEditing
+        ? this.pillButton("progress-view", "check", "Done editing", t, (cx) => this.stopEditingProgress(cx))
+        : this.pillButton("progress-edit", "edit", "Edit", t, (cx) => this.editProgress(task, cx)));
+    const progressBody = this.progressEditing
+      ? Textarea.new(this.progressInput).w_full().flex_none().px(10).py(8).rounded(8).border_1()
+        .border_color(this.progressFocused ? t.accent : t.input).bg(t.background).text_size(13).text_color(t.foreground)
+      : v_flex().w_full().flex_none().px(12).py(10).rounded(8).border_1().border_color(t.border).bg(t.chrome).text_size(13)
+        .child(progress.trim()
+          ? this.markdown(`progress-${task.id}`, progress, task).selectable(true)
+          : div().text_color(t.dim).child("Nothing yet. Agents write how the work goes here."));
+    // The buttons stay on top; everything under them scrolls when it doesn't fit.
+    const fields = v_flex().w_full().gap(8).pr(6).pb(4)
+      // The agent's summary first: what was done and where the result is.
+      .when(Boolean(result), (el) => el.child(this.resultBox(result, task, t, `result-open-${task.id}`)))
+      .child(label("Title"))
+      .child(Input.new(this.titleInput).w_full().h(36).px(10).flex_none().rounded(8).border_1()
+        .border_color(this.titleFocused ? t.accent : t.input).bg(t.background).text_size(14).text_color(t.foreground))
+      .child(label("Project"))
+      .child(Input.new(this.projectInput).w_full().h(32).px(10).flex_none().rounded(8).border_1()
+        .border_color(this.projectFocused ? t.accent : t.input).bg(t.background).text_size(13).text_color(t.foreground))
+      .child(h_flex().w_full().gap(6).flex_wrap().flex_none()
+        .children(picks.map((p) => this.chip(`pick-${p}`, p, null, false, t, (cx) => {
+          this.projectInput.set_value(p);
+          this.saveDetail(cx);
+          cx.notify();
+        })))
+        // A project that isn't on the board yet: pick its folder, and this task goes into it.
+        .child(this.chip("pick-new", "+ New project", null, false, t, (cx) => this.pickProject(cx, task.id))))
+      .when(this.newProject?.forTask === task.id, (el) => el.child(this.newProjectRow(t)))
+      .child(label("Description"))
+      // Grows with its text (see init), so a long description scrolls with the page.
+      .child(Textarea.new(this.descInput).w_full().flex_none().px(10).py(8).rounded(8).border_1()
+        .border_color(this.descFocused ? t.accent : t.input).bg(t.background).text_size(13).text_color(t.foreground))
+      // Where agents report: kept apart from the description, updated live while they work.
+      .child(progressHead)
+      .child(progressBody)
+      .child(h_flex().w_full().gap(10).flex_none().items_center().text_size(11).text_color(t.dim)
+        .child(div().flex_1().min_w(0).truncate().child(this.displayPath(task.id)))
+        .child(div().flex_none().child("Saved when you leave a field · Esc to go back")));
+    // Who works on it and how it goes, with the way to its terminal.
+    const state = states.get(task.id) ?? null;
+    const kind = this.kindOf(task, states);
+    const agentRow = state && v_flex().w_full().gap(6).p(8).flex_none().rounded(8).border_1()
+      .border_color(kind === "you" ? t.blocked + "66" : t.border).bg(kind === "you" ? t.blocked + "14" : t.chrome)
+      .child(h_flex().w_full().gap(8).items_center()
+        .child(div().flex_1().min_w(0).child(this.agentLine(state, t, kind === "review" ? "review" : null)))
+        .when(state.status !== "gone", (el) => el.child(kind === "you"
+          ? this.agentButton(task, state, t, "go-open")
+          : this.pillButton("go-open", "terminal", "Go to agent", t, (cx) => this.goToAgent(task, cx)))))
+      .when(kind === "you", (el) => el.child(this.askBox(state, t)));
+    return v_flex().id("detail").w_full().flex_1().min_h(0).gap(8)
+      .child(top)
+      .when(narrow, (el) => el.child(status))
+      .when(Boolean(agentRow), (el) => el.child(agentRow))
+      .child(v_flex().id("detail-scroll").w_full().flex_1().min_h(0).overflow_y_scrollbar().child(fields));
+  }
+
+  render() {
+    const t = theme();
+    if (props()?.startMenu) return this.startMenu(t);
+    const zoom = Number(settings()?.zoom) || 1;
+    const narrow = this.width > 0 && this.width / zoom < NARROW;
+    const open = this.visible().filter((x) => x.column !== "done").length;
+    const shown = this.open ? this.tasks.find((x) => x.id === this.open) : null;
+    const newProject = this.filter != null ? this.filter : this.spaceProject();
+    const states = this.agentStates();
+    const waiting = this.ordered(states).filter((x) => this.kindOf(x, states) === "you");
+    const checks = this.visible().filter((x) => ["review", "check"].includes(this.kindOf(x, states))).length;
+
+    const focusButton = h_flex().id("focus-mode").h(26).px(9).gap(5).flex_none().items_center().rounded(6)
+      .border_1().border_color(this.focusMode ? t.blocked : t.border).when(this.focusMode, (el) => el.bg(t.blocked + "26"))
+      .text_size(12).text_color(this.focusMode ? t.blocked : t.muted).cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip("Only what needs you stands out · F, or Esc to leave")
+      .on_click((_e, cx) => { cx.stop_propagation(); this.setFocusMode(!this.focusMode, cx); })
+      .child(svg("mods/board/focus.svg").size(13))
+      .child("Focus");
+    const header = h_flex().w_full().gap(10).items_center().flex_none()
+      .child(div().text_size(16).font_semibold().child("Task board"))
+      .child(div().text_size(12).text_color(t.dim).child(this.loaded ? `${open} open` : "loading…"))
+      .when(waiting.length > 0, (el) => el.child(div().text_size(12).font_medium().text_color(t.blocked).child(`${waiting.length} need${waiting.length === 1 ? "s" : ""} you`)))
+      .when(checks > 0, (el) => el.child(div().text_size(12).font_medium().text_color(reviewColor(t)).child(`${checks} to review`)))
+      .child(div().flex_1())
+      .when(!shown && !narrow, (el) => el.child(div().text_size(11).text_color(t.dim)
+        .child("j/k move · Enter go to agent · O open · F focus")))
+      .when(!shown, (el) => el.child(focusButton));
+
+    // NEXT MOVE: the task that has waited for the person the longest.
+    const next = waiting[0];
+    const nextState = next ? states.get(next.id) : null;
+    const nextMove = next && v_flex().w_full().flex_none().gap(6).px(12).py(10).rounded(8)
+      .bg(t.blocked + "14").border_1().border_color(t.blocked + "66")
+      .child(h_flex().w_full().gap(8).items_center()
+        .child(div().flex_none().text_size(10.5).font_semibold().text_color(t.blocked).child("NEXT MOVE"))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim)
+          .child([next.project, nextState?.since ? `waiting ${dur(Date.now() - nextState.since)}` : null,
+            waiting.length > 1 ? `${waiting.length - 1} more after it` : null].filter(Boolean).join(" · "))))
+      .child(div().w_full().whitespace_normal().text_size(14).font_medium().text_color(t.foreground)
+        .child(this.asks[nextState.address] ? `${next.title} asks: “${this.asks[nextState.address]}”` : `${next.title}: the agent waits for you`))
+      .child(h_flex().w_full().gap(6).items_center()
+        .child(this.agentButton(next, nextState, t, "next-answer") ?? div())
+        .child(this.pillButton("next-open", "chevron-right", "Open task", t, (cx) => { this.sel = next.id; this.openDetail(next, cx); })));
+
+    const addRow = h_flex().w_full().gap(8).items_center().flex_none()
+      .child(Input.new(this.newInput).flex_1().h(36).px(10).rounded(8).border_1()
+        .border_color(this.newFocused ? t.accent : t.input).bg(t.background).text_size(13).text_color(t.foreground))
+      // Which project a new task lands in.
+      .when(Boolean(newProject), (el) => el.child(this.badge(newProject, t)))
+      .child(h_flex().id("add").h(36).px(14).gap(6).flex_none().items_center().rounded(8)
+        .bg(t.solid).text_color(t.solid_foreground).text_size(13).font_medium().cursor_pointer()
+        .hover((s) => s.opacity(0.88))
+        .on_click((_e, cx) => this.add(cx))
+        .child(svg("mods/board/plus.svg").size(14))
+        .child("Add"));
+
+    const banner = (text, color) => div().w_full().flex_none().px(10).py(8).rounded(8).border_1().border_color(color)
+      .text_size(12).text_color(color).whitespace_normal().child(text);
+
+    // A press on the columns gives the board the keyboard (j/k, Enter, F); the fields keep theirs.
+    const takeKeys = (_e, _cx) => { if (!this.handle.is_focused()) this.handle.focus(); };
+    const body = shown
+      ? this.detail(shown, t, narrow, states)
+      : narrow
+        ? v_flex().id("board-scroll").w_full().flex_1().min_h(0).overflow_y_scrollbar().on_mouse_down("left", takeKeys)
+            .child(v_flex().w_full().gap(12).children(COLUMNS.map((c) => this.column(c, t, narrow, states))))
+        : div().id("board-columns").flex().flex_row().w_full().gap(12).flex_1().min_h(0).on_mouse_down("left", takeKeys)
+            .children(COLUMNS.map((c) => this.column(c, t, narrow, states)));
+
+    return v_flex().id("board-root").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
+      .on_size_change((size, cx) => {
+        if (Math.abs((size?.width ?? 0) - this.width) > 1) { this.width = size.width; cx.notify(); }
+      })
+      .size_full().p(14).gap(12).bg(t.background).text_color(t.foreground)
+      .child(header)
+      .when(!shown && Boolean(nextMove), (el) => el.child(nextMove))
+      .when(!shown, (el) => el.child(this.filterRow(t, states)))
+      .when(!shown && Boolean(this.newProject), (el) => el.child(this.newProjectRow(t)))
+      .when(!shown && !this.newProject && Boolean(this.filter), (el) => el.child(this.projectInfo(t)))
+      .when(!shown, (el) => el.child(addRow))
+      .when(Boolean(this.broken), (el) => el.child(banner(this.broken, t.blocked)))
+      .when(Boolean(this.registryBroken) && !this.broken, (el) => el.child(banner(this.registryBroken, t.blocked)))
+      .when(Boolean(this.notice) && !this.broken, (el) => el.child(banner(this.notice, t.muted)))
+      .child(body);
+  }
+}

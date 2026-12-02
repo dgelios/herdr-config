@@ -1,0 +1,46 @@
+# Herdr settings sync: only the person's own files are tracked.
+# Everything else in this folder is written or replaced by Herdr itself.
+# New personal mods/layouts: name them my-* (or add a line below).
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/sync.ps1
+!/settings.json
+!/keys.json
+!/programs.json
+!/AGENTS.local.md
+
+# Layouts: only personal ones (my-*) and the remembered clicks
+!/layouts/
+/layouts/*
+!/layouts/my-*.json
+!/layouts/my-*.svg
+!/layouts/.state/
+
+# Mods: only personal ones, without files the app writes into them
+!/mods/
+/mods/*
+!/mods/board/
+!/mods/my-*/
+/mods/*/*.d.ts
+/mods/*/jsconfig.json
+
+# What the board remembers (its project filter). my-agents/my-tabs keep
+# per-machine terminal and space ids there, so they are not synced.
+!/data/
+/data/*
+!/data/board/
+
+# Task board: tasks, archive, projects
+!/board/
+
+# Themes: personal ones only (the shipped two are skipped)
+!/themes/
+/themes/atom-one-dark.json
+/themes/win98.json
+
+*.error
+*.reset-*
+*.old-*
+*.corrupt-*

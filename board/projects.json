@@ -1,0 +1,20 @@
+{
+  "projects": [
+    {
+      "name": "CCProjects",
+      "folder": "F:\\CCProjects"
+    },
+    {
+      "name": "agent-configs",
+      "folder": "F:\\Corsair_sources\\olympus_qa\\agent-configs"
+    },
+    {
+      "name": "mcp-olympus-bus",
+      "folder": "F:\\Corsair_sources\\olympus_qa\\agent-configs\\mcp-olympus-bus"
+    },
+    {
+      "name": "herdr-app",
+      "folder": "C:\\Users\\Gelios\\.config\\herdr-app"
+    }
+  ]
+}
