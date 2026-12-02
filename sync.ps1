@@ -11,7 +11,19 @@ if ($LASTEXITCODE -ne 0) {
     if ($LASTEXITCODE -ne 0) { throw "commit failed" }
 }
 git pull --rebase -q
-if ($LASTEXITCODE -ne 0) { throw "pull failed: both computers changed the same file. Ask an agent to resolve it." }
+while ($LASTEXITCODE -ne 0) {
+    $conflicts = @(git diff --name-only --diff-filter=U)
+    if ($conflicts.Count -eq 1 -and $conflicts[0] -eq "AGENTS.md") {
+        # Herdr rewrites AGENTS.md for its own version: keep this computer's copy
+        git checkout --theirs -- AGENTS.md
+        git add AGENTS.md
+        $env:GIT_EDITOR = "true"
+        git rebase --continue
+    } else {
+        git rebase --abort 2>$null
+        throw "pull failed: both computers changed the same file ($($conflicts -join ', ')). Ask an agent to resolve it."
+    }
+}
 git push -q
 if ($LASTEXITCODE -ne 0) { throw "push failed" }
 Write-Host "Herdr settings synced."

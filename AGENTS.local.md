@@ -322,8 +322,25 @@ clashes with ours). Its ideas were built into our `mods/board` instead:
 - This folder is a git repo (branch `main`) so the person can use the same setup on another computer.
   `.gitignore` is a whitelist: only their own files are tracked (settings.json, keys.json, AGENTS.local.md,
   `layouts/my-*.json`, `layouts/.state/`, `mods/board`, `mods/my-*` without the app-written `*.d.ts` /
-  `jsconfig.json`, `data/board`, `board/`, personal themes). Shipped layouts/mods and Herdr's bookkeeping are not.
+  `jsconfig.json`, `data/board`, `board/`, personal themes, and `AGENTS.md` at the person's request). Shipped
+  layouts/mods and Herdr's bookkeeping are not. Herdr rewrites `AGENTS.md` on every start, so it changes with each
+  Herdr update; on a rebase conflict that touches only `AGENTS.md`, `sync.ps1` keeps this computer's copy.
 - A new personal mod or layout must be named `my-*` (or get a line in `.gitignore`), or it won't sync.
 - `sync.ps1` commits ("Sync from <COMPUTERNAME>"), pulls with rebase and pushes; the person runs it, or
   asks an agent to. Don't commit or push on your own. `README.md` has the new-computer steps (in Ukrainian).
 - `.gitattributes` has `* -text`: files stay byte-for-byte, no line-ending conversion.
+
+## Priority (2026-12-02)
+
+- Four states: High, Medium, Low, none. **Medium is the default** (the person asked): a task file without a `priority:`
+  line is Medium, and Medium is never written. Written lines: `priority: high` / `low` / `none` ("none" = taken off on
+  purpose). `normal`, `p2`, `urgent`, `Low`… are read and rewritten to the plain word.
+  `PRIORITIES`, `NO_PRIORITY`, `DEFAULT_PRIORITY`, `priorityOf()`, `priorityColor()`, `PRIORITY_CYCLE` in `mods/board/main.js`.
+- Colors, as the person asked: High = red (theme `ansi1`) pill plus a red bar on the card's left edge when no agent state
+  colors it; Medium = yellowish (`ansi3`); Low = light blue (`ansi6`) and a quieter title in To do; none = a dim flag
+  icon. Icons `mods/board/prio-*.svg`. Not shown in Done.
+- Changing it: click the pill/flag on a card (medium -> high -> low -> none -> medium), right click on a pill takes the
+  priority off, key P on the card picked with j/k, or the chips High / Medium / Low / None in the "Priority" row of an
+  opened task. `setPriority` writes only that field.
+- To do order: queued tasks, then High, Medium, none, Low; newest first within each. Other columns keep their order.
+- Backup of the code before this: `board/code-backup/main.before-priority.js`.

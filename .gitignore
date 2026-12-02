@@ -10,6 +10,8 @@
 !/keys.json
 !/programs.json
 !/AGENTS.local.md
+# Herdr rewrites AGENTS.md on every start (sync.ps1 keeps this computer's copy on conflict)
+!/AGENTS.md
 
 # Layouts: only personal ones (my-*) and the remembered clicks
 !/layouts/
