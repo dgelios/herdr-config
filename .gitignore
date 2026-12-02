@@ -6,6 +6,7 @@
 !/.gitattributes
 !/README.md
 !/sync.ps1
+!/sync-schedule.ps1
 !/settings.json
 !/keys.json
 !/programs.json

@@ -326,8 +326,11 @@ clashes with ours). Its ideas were built into our `mods/board` instead:
   layouts/mods and Herdr's bookkeeping are not. Herdr rewrites `AGENTS.md` on every start, so it changes with each
   Herdr update; on a rebase conflict that touches only `AGENTS.md`, `sync.ps1` keeps this computer's copy.
 - A new personal mod or layout must be named `my-*` (or get a line in `.gitignore`), or it won't sync.
-- `sync.ps1` commits ("Sync from <COMPUTERNAME>"), pulls with rebase and pushes; the person runs it, or
-  asks an agent to. Don't commit or push on your own. `README.md` has the new-computer steps (in Ukrainian).
+- `sync.ps1` commits everything ("Sync from <COMPUTERNAME>"), pulls with rebase (`--autostash`) and pushes.
+  It runs by itself, hidden, at logon and every 15 minutes: Windows task "Herdr settings sync", registered by
+  `sync-schedule.ps1` (run once per computer; `conhost --headless pwsh ... -Quiet`). The person wanted the repo
+  updated often, half-done work included. Log: `sync.log` (not synced); a failure in the background shows a
+  Windows notification. Don't commit or push on your own beyond that; running `sync.ps1` when asked is fine. `README.md` has the new-computer steps (in Ukrainian).
 - `.gitattributes` has `* -text`: files stay byte-for-byte, no line-ending conversion.
 
 ## Priority (2026-12-02)
@@ -339,8 +342,10 @@ clashes with ours). Its ideas were built into our `mods/board` instead:
 - Colors, as the person asked: High = red (theme `ansi1`) pill plus a red bar on the card's left edge when no agent state
   colors it; Medium = yellowish (`ansi3`); Low = light blue (`ansi6`) and a quieter title in To do; none = a dim flag
   icon. Icons `mods/board/prio-*.svg`. Not shown in Done.
-- Changing it: click the pill/flag on a card (medium -> high -> low -> none -> medium), right click on a pill takes the
-  priority off, key P on the card picked with j/k, or the chips High / Medium / Low / None in the "Priority" row of an
-  opened task. `setPriority` writes only that field.
+- Changing it (the person asked for a dropdown, on the card and in the opened task): a click on the pill/flag opens a
+  popup (the board mod itself, props `{priorityMenu: {id, file, current}}`, 190x144): High, Medium, Low, a line, No
+  priority, a check on the current one. The popup writes the task's file itself (`pickPriority` -> `writeTask`); the board
+  shows it from the file. The opened task has the same pill, bigger (`priorityButton(task, t, id, true)`).
+  Key P on the card picked with j/k still steps medium -> high -> low -> none (`PRIORITY_CYCLE`, `setPriority`).
 - To do order: queued tasks, then High, Medium, none, Low; newest first within each. Other columns keep their order.
 - Backup of the code before this: `board/code-backup/main.before-priority.js`.
