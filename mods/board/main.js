@@ -9,8 +9,10 @@
 // when it starts. Changes made outside the board (by agents) show up by themselves.
 // An opened task shows its Progress as formatted Markdown (edited only after "Edit"); cards count
 // its checkboxes ("5/7"), and in Review show the agent's closing "### Result" block.
-// The same session: "Start with…" also lists running agents (a free one gets the task now, a busy one
-// queues it: "queued: t17", sent by the board when its turn ends), and "+" on an agent's card gives it a new small task.
+// "Start with…" opens one window for the whole choice: who does it (a new session with one of the installed agents,
+// or an agent already running: the same session), and for a new session its model and effort. It opens on the last
+// choice, so Enter repeats it. A free running agent gets the task now, a busy one queues it ("queued: t17", sent by the
+// board when its turn ends), and "+" on an agent's card gives it a new small task.
 // Priority ("priority: high" / "low" / "none" in the header; no line: medium, the default): a colored pill on the card
 // (a click opens a dropdown, P steps through), the same dropdown in the opened task; To do lists high, medium, none, low.
 // A run: tick several To do cards (they show "Queue 1", "Queue 2"… in the order ticked), then "Run one by one with…":
@@ -19,7 +21,7 @@
 // stopped (a question, a pause) keeps its task in progress and the queue waits.
 
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView, ScrollHandle } from "gpui-base";
 import {
   theme, settings, panes, spaces, run, appHome, readTextFile, writeTextFile, watchFolder, checking, notify,
   openOverlay, closeOverlay, props, knownAgents, shared, setShared, pickFolder, agents, hc, exec, home,
@@ -287,10 +289,23 @@ const TASK_AS_ARGUMENT = new Set(["claude", "codex"]);
 // Agents left out of "Start with…" (the person doesn't want them offered).
 const HIDDEN_AGENTS = new Set(["copilot"]);
 
-// Agents whose model can be chosen at start, and how their models are listed.
+/// Agents whose model and effort can be chosen at start, and how their models are listed.
 const MODEL_AGENTS = new Set(["claude", "codex", "opencode", "antigravity"]);
 const MODEL_LISTS = "board.model-lists"; // shared: the last list each agent gave
-const LAST_MODEL = "board.last-model"; // shared: the model last picked per agent
+const LAST_MODEL = "board.last-model"; // shared: the model last picked per agent (before effort was added; read once)
+// shared: { agent: "<key>", picks: { "<key>": { model, effort } } }: what the start window opens with.
+const LAST_START = "board.last-start";
+
+// Effort (how hard the model thinks), weakest first. Agents name the levels themselves; these are the usual ones.
+const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const sortEfforts = (list) => [...new Set(list)].sort((a, b) => {
+  const rank = (e) => (EFFORT_ORDER.includes(e) ? EFFORT_ORDER.indexOf(e) : EFFORT_ORDER.length);
+  return rank(a) - rank(b);
+});
+const effortName = (e) => (e === "xhigh" ? "XHigh" : e.charAt(0).toUpperCase() + e.slice(1));
+// `claude --effort` and `agy --effort` take these (their --help).
+const FLAG_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+
 // Claude Code's aliases always mean the latest model of each kind.
 const CLAUDE_MODELS = [
   { group: "Anthropic", id: "fable", name: "Fable (latest)" },
@@ -305,7 +320,61 @@ const shell = (line) => (onWindows()
   ? exec("pwsh", ["-NoLogo", "-NoProfile", "-Command", line], { timeout: 90000 })
   : exec("sh", ["-lc", line], { timeout: 90000 }));
 
-// [{ group, id, name }] for an agent, newest list from the agent itself.
+// "GPT-6 Sol" and "gpt-6-sol" are one name: no need to show the id beside it.
+const sameName = (name, id) => !name || String(name).toLowerCase().replace(/[\s_-]+/g, "") === String(id).toLowerCase().replace(/[\s_-]+/g, "");
+
+// Antigravity lists one model once per effort ("gemini-x-high  Gemini X (High)"): shown as one
+// model with effort levels; `variants` says which listed id each level is.
+const EFFORT_SUFFIX = /^(.+)-(minimal|low|medium|high|xhigh|max)$/i;
+function groupByEffort(list) {
+  const bases = new Map();
+  for (const m of list) {
+    const hit = EFFORT_SUFFIX.exec(m.id);
+    if (!hit) continue;
+    const g = bases.get(hit[1]) ?? { group: m.group, id: hit[1], name: m.name.replace(/\s*\([^)]*\)\s*$/, "") || hit[1], variants: {} };
+    g.variants[hit[2].toLowerCase()] = m.id;
+    bases.set(hit[1], g);
+  }
+  const out = [];
+  const seen = new Set();
+  for (const m of list) {
+    const base = EFFORT_SUFFIX.exec(m.id)?.[1];
+    const g = base ? bases.get(base) : null;
+    // A lone "-max" may just be the model's name: only real families are folded.
+    if (!g || Object.keys(g.variants).length < 2) { out.push(m); continue; }
+    if (seen.has(base)) continue;
+    seen.add(base);
+    out.push({ ...g, efforts: sortEfforts(Object.keys(g.variants)), hint: sameName(g.name, g.id) ? null : g.id });
+  }
+  return out;
+}
+
+// OpenCode's models with the effort levels ("variants") each one has, from its server;
+// the plain `opencode models` list (no levels) when that isn't available.
+async function openCodeModels() {
+  try {
+    const data = JSON.parse((await shell("opencode api GET /api/model")).stdout);
+    const list = (data?.data ?? []).filter((m) => m && m.id && m.providerID && m.enabled !== false);
+    if (list.length) {
+      const order = [...new Set(list.map((m) => m.providerID))];
+      list.sort((x, y) => order.indexOf(x.providerID) - order.indexOf(y.providerID));
+      return list.map((m) => ({
+        group: m.providerID,
+        id: `${m.providerID}/${m.id}`,
+        name: m.name || m.id,
+        hint: sameName(m.name, m.id) ? null : m.id,
+        efforts: (m.variants ?? []).map((v) => v?.id).filter((v) => typeof v === "string" && /^[\w.-]+$/.test(v)),
+      }));
+    }
+  } catch {}
+  // "provider/model" per line; grouped by provider.
+  const out = (await shell("opencode models")).stdout;
+  return out.split(/\r?\n/).map((l) => l.trim()).filter((l) => /^[^\s/]+\/\S+$/.test(l))
+    .map((l) => ({ group: l.slice(0, l.indexOf("/")), id: l, name: l.slice(l.indexOf("/") + 1) }));
+}
+
+// [{ group, id, name, hint?, efforts?, variants?, usual? }] for an agent, newest list from the agent itself.
+// `efforts`: the levels that model takes; `usual`: the level it uses when none is asked for.
 async function loadModels(key) {
   if (key === "claude") return CLAUDE_MODELS;
   if (key === "codex") {
@@ -313,37 +382,98 @@ async function loadModels(key) {
     const data = JSON.parse((await readTextFile(`${home()}/.codex/models_cache.json`)) ?? "{}");
     return (data.models ?? [])
       .filter((m) => m && m.slug && m.visibility !== "hide")
-      .map((m) => ({ group: "OpenAI", id: m.slug, name: m.display_name || m.slug }));
+      .map((m) => ({
+        group: "OpenAI",
+        id: m.slug,
+        name: m.display_name || m.slug,
+        hint: sameName(m.display_name, m.slug) ? null : m.slug,
+        efforts: (m.supported_reasoning_levels ?? []).map((l) => (typeof l === "string" ? l : l?.effort))
+          .filter((l) => typeof l === "string" && /^[\w.-]+$/.test(l)),
+        usual: typeof m.default_reasoning_level === "string" ? m.default_reasoning_level : null,
+      }));
   }
   if (key === "antigravity") {
     const out = (await shell("agy models")).stdout;
-    return out.split(/\r?\n/).map((line) => line.split("\t")).filter((p) => p.length >= 2 && p[0].trim())
-      .map(([id, name]) => ({ group: "Google", id: id.trim(), name: name.trim() || id.trim() }));
+    return groupByEffort(out.split(/\r?\n/).map((line) => line.split("\t")).filter((p) => p.length >= 2 && p[0].trim())
+      .map(([id, name]) => ({ group: "Google", id: id.trim(), name: name.trim() || id.trim() })));
   }
-  if (key === "opencode") {
-    // "provider/model" per line; grouped by provider.
-    const out = (await shell("opencode models")).stdout;
-    return out.split(/\r?\n/).map((l) => l.trim()).filter((l) => /^[^\s/]+\/\S+$/.test(l))
-      .map((l) => ({ group: l.slice(0, l.indexOf("/")), id: l, name: l.slice(l.indexOf("/") + 1) }));
-  }
+  if (key === "opencode") return openCodeModels();
   return [];
 }
 
-// The command that starts an agent with a model (no model: as the agent is set up).
-function argvWithModel(agent, model) {
+// What "Default" means on this computer, where the agent's own settings say it: { model, effort }.
+async function loadUsual(key) {
+  try {
+    if (key === "claude") {
+      const s = JSON.parse((await readTextFile(`${home()}/.claude/settings.json`)) ?? "{}");
+      return { model: typeof s.model === "string" ? s.model : null, effort: typeof s.effortLevel === "string" ? s.effortLevel : null };
+    }
+    if (key === "codex") {
+      // Top of config.toml only: after the first [section] the same names mean something else.
+      const top = ((await readTextFile(`${home()}/.codex/config.toml`)) ?? "").split(/^\s*\[/m)[0];
+      const value = (name) => new RegExp(`^\\s*${name}\\s*=\\s*["']([^"']+)["']`, "m").exec(top)?.[1] ?? null;
+      return { model: value("model"), effort: value("model_reasoning_effort") };
+    }
+  } catch {}
+  return { model: null, effort: null };
+}
+
+// The effort levels to offer for an agent and a model (`model` null: Default, the agent's own).
+function effortsFor(key, model, models, usualModel) {
+  if (key === "claude") return FLAG_EFFORTS;
+  if (key === "codex") {
+    // Default model: the levels of the model Codex is set up with, else the ones every model takes.
+    const m = model ?? (models ?? []).find((x) => x.id === usualModel);
+    if (m) return m.efforts ?? [];
+    const lists = (models ?? []).map((x) => x.efforts ?? []).filter((l) => l.length);
+    return lists.length ? lists[0].filter((e) => lists.every((l) => l.includes(e))) : [];
+  }
+  if (key === "antigravity") {
+    if (model) return model.variants ? model.efforts : FLAG_EFFORTS;
+    const all = sortEfforts((models ?? []).flatMap((x) => (x.variants ? x.efforts : [])));
+    return all.length ? all : FLAG_EFFORTS;
+  }
+  // OpenCode sets effort per model: none without one.
+  if (key === "opencode") return model?.efforts ?? [];
+  return [];
+}
+
+// The command that starts an agent with a model and an effort (`model`: an entry of its list;
+// null for either: as the agent is set up).
+function argvFor(agent, model, effort) {
   const argv = agent.run ?? [agent.key];
-  if (!model) return argv;
-  if (agent.key === "claude" || agent.key === "antigravity") return [...argv, "--model", model];
-  if (agent.key === "codex") return [...argv, "-m", model];
+  if (agent.key === "claude") return [...argv, ...(model ? ["--model", model.id] : []), ...(effort ? ["--effort", effort] : [])];
+  // Bare value: Codex reads what isn't TOML as a plain string, and quotes don't survive every shell.
+  if (agent.key === "codex") return [...argv, ...(model ? ["-m", model.id] : []), ...(effort ? ["-c", `model_reasoning_effort=${effort}`] : [])];
+  if (agent.key === "antigravity") {
+    // A listed id already says its effort; --model and --effort together cancel each other (tested).
+    if (model?.variants) return [...argv, "--model", (effort && model.variants[effort]) || model.id];
+    return [...argv, ...(model ? ["--model", model.id] : []), ...(effort ? ["--effort", effort] : [])];
+  }
   if (agent.key === "opencode") {
+    if (!model) return argv;
     // OpenCode's window has no --model: a private server (--standalone) with an inline config does it
-    // (the shared background server would keep its own model). Tested by hand.
-    const config = JSON.stringify({ model }).replace(/'/g, "");
+    // (the shared background server would keep its own model). "#level" picks the effort. Tested by hand.
+    const config = JSON.stringify({ model: effort ? `${model.id}#${effort}` : model.id }).replace(/'/g, "");
     return onWindows()
       ? ["pwsh", "-NoLogo", "-NoProfile", "-Command", `$env:OPENCODE_CONFIG_CONTENT='${config}'; ${argv.join(" ")} --standalone`]
       : ["sh", "-c", `OPENCODE_CONFIG_CONTENT='${config}' exec ${argv.join(" ")} --standalone`];
   }
   return argv;
+}
+
+// "Claude Code · Sonnet (latest) · High": a start choice in words.
+const choiceText = (agentName, model, effort) => [agentName, model ? (model.name ?? model.id ?? model) : null, effort ? effortName(effort) : null]
+  .filter(Boolean).join(" · ");
+
+// What the start window opens on: the agent, model and effort started last time ("" when nothing yet).
+function lastStartText() {
+  const last = shared(LAST_START);
+  if (!last?.agent) return "";
+  const agent = Object.values(shared(KNOWN) ?? {}).flat().find((a) => a?.key === last.agent);
+  const pick = last.picks?.[last.agent] ?? {};
+  const model = pick.model ? (shared(MODEL_LISTS)?.[last.agent] ?? CLAUDE_MODELS).find((m) => m.id === pick.model) ?? pick.model : null;
+  return choiceText(agent?.name ?? last.agent, model, pick.effort || null);
 }
 
 // Checks ok() every 100 ms until it gives something, for up to ms.
@@ -637,7 +767,7 @@ function projectColor(name, t) {
 
 export default class Board extends View {
   init(_props, cx) {
-    // The same mod also draws the "Start with…" popup (props.startMenu): no files, no watching.
+    // The same mod also draws the "Start with…" window (props.startMenu): no files, no watching.
     if (props()?.startMenu) return this.initStartMenu(cx);
     // ...and the "New task for this agent" popup (props.quickTask).
     if (props()?.quickTask) return this.initQuickTask(cx);
@@ -1624,20 +1754,19 @@ export default class Board extends View {
     return { create: { name: entry.name, folder: entry.folder } };
   }
 
-  // "Start with…": agents already running (the same session) and a new session (when the board
-  // knows where the project lives: `target`, else null). `more`: the tasks that follow `task` in a
+  // "Start with…": one window for the whole choice. Who does it: a new session (when the board
+  // knows where the project lives: `target`, else null) or an agent already running (the same
+  // session); for a new session, its model and effort. `more`: the tasks that follow `task` in a
   // run; the chosen agent gets them one by one.
   openStartMenu(task, target, more = []) {
     const space = target?.space ?? null;
     const machine = space?.machine ?? null;
-    const cached = target ? (shared(KNOWN)?.[machine ?? ""] ?? []).filter((a) => a.installed && !HIDDEN_AGENTS.has(a.key)).length : 0;
-    const running = agentChoices(space?.id ?? null, task.project, this.registry).length;
-    const height = 16 + (more.length ? 62 : 0) + (running ? 26 + running * 42 : 0) + (target ? 26 + Math.max(2, cached) * 31 : 40);
     openOverlay({
       mod: "board",
-      kind: "popup",
-      width: 330,
-      height: Math.min(520, height),
+      kind: "dialog",
+      modal: true, // a click beside it must not cut a start halfway; Esc and Cancel close it
+      width: 800,
+      height: 500,
       props: {
         startMenu: {
           id: task.id,
@@ -1650,31 +1779,57 @@ export default class Board extends View {
           machine,
           create: Boolean(target?.create),
           canStart: Boolean(target),
-          // The board's saved projects: the popup tells which running agents work on this one.
+          // The board's saved projects: the window tells which running agents work on this one.
           registry: this.registry,
-          more: more.map((x) => ({ id: x.id, title: x.title, file: this.path(x.id) })),        },
+          more: more.map((x) => ({ id: x.id, title: x.title, file: this.path(x.id) })),
+        },
       },
     });
   }
 
   initStartMenu(cx) {
-    // Second step: the chosen agent's models.
-    if (props().startMenu.agent) return this.initModelMenu(cx);
-    const where = props().startMenu.machine ?? "";
+    const m = props().startMenu;
+    const where = m.machine ?? "";
+    this.handle = cx.focus_handle();
     this.choices = shared(KNOWN)?.[where] ?? [];
     this.holding = new Set(); // agents with a board task in progress: a new task waits behind it
+    // Who gets the task: { kind: "new", key } | { kind: "running", address }. Null: the usual one (currentWho).
+    this.who = null;
+    // What each agent was started with last time: the window opens on it.
+    const last = shared(LAST_START) ?? {};
+    const old = shared(LAST_MODEL) ?? {};
+    this.lastAgent = typeof last.agent === "string" ? last.agent : null;
+    this.picks = {};
+    for (const key of MODEL_AGENTS) {
+      const p = last.picks?.[key];
+      this.picks[key] = p ? { model: p.model || null, effort: p.effort || null } : { model: old[key] || null, effort: null };
+    }
+    this.modelLists = { ...(shared(MODEL_LISTS) ?? {}) };
+    if (!this.modelLists.claude?.length) this.modelLists.claude = CLAUDE_MODELS;
+    this.listState = {}; // agent key -> "loading" | "ok" | "failed"
+    this.usual = {}; // agent key -> { model, effort }: what Default means on this computer
+    this.modelSearch = InputState.new({ placeholder: "Search models…" });
+    this.modelSearch.on("change", (_e, cx) => cx.notify());
+    this.modelSearch.on("submit", (_e, cx) => this.enter(cx));
+    this.modelScroll = ScrollHandle.new();
+    this.reveal = true; // bring the chosen model into view once its list shows
+    this.takeKeyboard();
     if (checking()) return;
     cx.spawn(async (cx) => {
-      this.holding = await holdingAgents(props().startMenu.id);
+      this.holding = await holdingAgents(m.id);
       cx.notify();
+      const who = this.currentWho();
+      if (who?.kind === "new") await this.loadLists(who.key, cx);
     });
-    if (!props().startMenu.canStart) return; // no new session offered: nothing to check
+    if (!m.canStart) return; // no new session offered: nothing to check
     cx.spawn(async (cx) => {
       try {
-        this.choices = await knownAgents({ on: props().startMenu.machine });
+        this.choices = await knownAgents({ on: m.machine });
         setShared(KNOWN, { ...shared(KNOWN), [where]: this.choices });
       } catch { this.failed = true; }
       cx.notify();
+      const who = this.currentWho();
+      if (who?.kind === "new") await this.loadLists(who.key, cx);
     });
   }
 
@@ -1753,102 +1908,156 @@ export default class Board extends View {
         .child(this.starting ?? hint));
   }
 
-  // An agent picked: agents with models to choose from get a second popup, the rest start now.
-  pickAgent(agent, cx) {
-    if (!MODEL_AGENTS.has(agent.key)) return this.startWith(agent, null, cx);
-    const { key, name, run: argv, icon, tint } = agent;
-    openOverlay({
-      mod: "board",
-      kind: "popup",
-      width: 340,
-      height: 460,
-      props: { startMenu: { ...props().startMenu, agent: { key, name, run: argv, icon, tint } } },
-    });
-    closeOverlay(props().overlay);
+  // ---------- the start window: who, model, effort ----------
+
+  installedAgents() {
+    return (this.choices ?? []).filter((a) => a.installed && a.key && !HIDDEN_AGENTS.has(a.key));
   }
 
-  initModelMenu(cx) {
-    const key = props().startMenu.agent.key;
-    this.models = shared(MODEL_LISTS)?.[key] ?? (key === "claude" ? CLAUDE_MODELS : []);
-    this.modelSearch = InputState.new({ placeholder: "Search models…" });
-    this.modelSearch.on("change", (_e, cx) => cx.notify());
-    this.modelSearch.on("submit", (_e, cx) => {
-      const first = this.matchingModels()[0];
-      if (first) this.chooseModel(first.id, cx);
-    });
-    this.modelSearch.focus();
-    if (checking()) return;
-    // The list can change (new models, new providers): refresh it, show the saved one meanwhile.
-    cx.spawn(async (cx) => {
-      try {
-        const fresh = await loadModels(key);
-        if (fresh.length) {
-          this.models = fresh;
-          setShared(MODEL_LISTS, { ...(shared(MODEL_LISTS) ?? {}), [key]: fresh });
-        }
-      } catch {
-        this.modelsFailed = true;
-      }
-      this.modelsLoaded = true;
-      cx.notify();
-    });
+  runningAgents() {
+    const m = props().startMenu;
+    return agentChoices(m.space, m.project, m.registry);
   }
 
-  matchingModels() {
+  // Who gets the task: what the person clicked; else a new session with the agent used last time
+  // (the first installed one); else the first running agent.
+  currentWho() {
+    const installed = props().startMenu.canStart ? this.installedAgents() : [];
+    const running = this.runningAgents();
+    const w = this.who;
+    if (w?.kind === "new" && installed.some((a) => a.key === w.key)) return w;
+    if (w?.kind === "running" && running.some((a) => a.address === w.address)) return w;
+    const usual = installed.find((a) => a.key === this.lastAgent) ?? installed[0];
+    if (usual) return { kind: "new", key: usual.key };
+    return running[0] ? { kind: "running", address: running[0].address } : null;
+  }
+
+  // An agent's models and what its Default means: the saved list shows at once, a fresh one follows.
+  async loadLists(key, cx) {
+    if (!key || !MODEL_AGENTS.has(key) || this.listState[key]) return;
+    this.listState[key] = "loading";
+    cx.notify();
+    let fresh = null;
+    try { fresh = await loadModels(key); } catch {}
+    this.usual[key] = await loadUsual(key);
+    if (fresh?.length) {
+      this.modelLists[key] = fresh;
+      setShared(MODEL_LISTS, { ...(shared(MODEL_LISTS) ?? {}), [key]: fresh });
+    }
+    this.listState[key] = fresh ? "ok" : "failed";
+    this.reveal = true;
+    this.takeKeyboard();
+    cx.notify();
+  }
+
+  // Typing goes to the model search when it shows (long lists), else the window keeps the keys (Enter).
+  searchShown() {
+    const c = this.choice();
+    return Boolean(c?.agent) && MODEL_AGENTS.has(c.agent.key) && c.models.length > 8;
+  }
+
+  takeKeyboard() {
+    if (this.searchShown()) return this.modelSearch.focus();
+    this.modelSearch.blur();
+    this.handle.focus();
+  }
+
+  setWho(who, cx) {
+    this.who = who;
+    this.modelSearch.set_value("");
+    this.reveal = true;
+    this.takeKeyboard();
+    cx.notify();
+    if (who.kind === "new") cx.spawn(async (cx) => this.loadLists(who.key, cx));
+  }
+
+  // The models that have every search word.
+  matchingModels(models) {
     const words = oneLine(this.modelSearch?.value()).toLowerCase().split(" ").filter(Boolean);
-    return (this.models ?? []).filter((m) => {
+    if (!words.length) return models;
+    return models.filter((m) => {
       const text = `${m.group} ${m.id} ${m.name}`.toLowerCase();
       return words.every((w) => text.includes(w));
     });
   }
 
-  chooseModel(model, cx) {
-    const agent = props().startMenu.agent;
-    setShared(LAST_MODEL, { ...(shared(LAST_MODEL) ?? {}), [agent.key]: model ?? "" });
-    this.startWith(agent, model, cx);
+  // The choice as it stands: who, and for a new session its agent, model and effort. Only what the
+  // lists still offer: a model that's gone, or an effort this model doesn't take, falls back to Default.
+  choice() {
+    const who = this.currentWho();
+    if (!who) return null;
+    if (who.kind === "running") {
+      const a = this.runningAgents().find((x) => x.address === who.address);
+      return a ? { who, running: a } : null;
+    }
+    const agent = this.installedAgents().find((a) => a.key === who.key);
+    if (!agent) return null;
+    const key = agent.key;
+    const models = MODEL_AGENTS.has(key) ? this.modelLists[key] ?? [] : [];
+    const pick = this.picks[key] ?? { model: null, effort: null };
+    let model = pick.model ? models.find((x) => x.id === pick.model) ?? null : null;
+    let wanted = pick.effort;
+    if (pick.model && !model) {
+      // Saved before models were folded by effort: "gemini-x-high" is model "gemini-x", effort "high".
+      const family = models.find((x) => x.variants && Object.values(x.variants).includes(pick.model));
+      if (family) {
+        model = family;
+        wanted = wanted ?? Object.keys(family.variants).find((e) => family.variants[e] === pick.model);
+      } else if (!models.length) {
+        // The list hasn't come yet: the saved name stands until it does.
+        model = { group: "", id: pick.model, name: pick.model };
+      }
+    }
+    const efforts = effortsFor(key, model, models, this.usual[key]?.model ?? null);
+    const effort = wanted && efforts.includes(wanted) ? wanted : null;
+    return { who, agent, models, model, efforts, effort };
   }
 
-  modelMenu(t) {
-    const agent = props().startMenu.agent;
-    const last = shared(LAST_MODEL)?.[agent.key] || null;
-    const list = this.matchingModels();
-    const searching = Boolean(oneLine(this.modelSearch?.value()));
-    const row = (id, label, hint, model) => h_flex().id(id).h(28).px(8).gap(8).rounded(6).flex_none().items_center()
-      .text_color(t.foreground).cursor_pointer().hover((el) => el.bg(t.hover))
-      .on_click((_e, cx) => this.chooseModel(model, cx))
-      .child(div().flex_1().min_w(0).truncate().child(label))
-      .when(Boolean(hint), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(hint)));
-    const rows = [];
-    if (!searching) {
-      rows.push(row("model-default", "Default", "as the agent is set up", null));
-      const lastModel = last && (this.models ?? []).find((m) => m.id === last);
-      if (last) rows.push(row("model-last", lastModel?.name ?? last, "last used", last));
-    }
-    let group = null;
-    for (const m of list) {
-      if (m.group !== group) {
-        group = m.group;
-        rows.push(div().px(8).pt(8).pb(2).flex_none().text_size(11).font_medium().text_color(t.dim).child(group));
+  // A model or an effort clicked. Kept as it shows now, so a level another model took doesn't come back later.
+  setPick(change, cx) {
+    const c = this.choice();
+    if (!c?.agent) return;
+    this.picks[c.agent.key] = { model: c.model?.id ?? null, effort: c.effort ?? null, ...change };
+    cx.notify();
+  }
+
+  // Enter: with search words typed it takes the first model found; otherwise it starts.
+  enter(cx) {
+    const now = Date.now();
+    if (now - (this.enterAt ?? 0) < 250) return; // the field's own Enter and the window's are one press
+    this.enterAt = now;
+    const c = this.choice();
+    if (c?.agent && oneLine(this.modelSearch.value())) {
+      const first = this.matchingModels(c.models)[0];
+      if (first) {
+        this.setPick({ model: first.id }, cx);
+        this.modelSearch.set_value("");
+        this.reveal = true;
       }
-      rows.push(row(`model-${m.group}-${m.id}`, m.name, m.name !== m.id ? m.id : null, m.id));
+      cx.notify();
+      return;
     }
-    return v_flex().w_full().p(5).gap(4).bg(t.popover).text_size(12.8)
-      .child(h_flex().px(8).pt(4).gap(8).items_center()
-        .child(agentIcon(agent, 14, t.foreground))
-        .child(div().flex_1().truncate().text_size(11).text_color(t.dim).child(`${agent.name}: which model?`)))
-      .child(Input.new(this.modelSearch).w_full().h(30).px(8).rounded(6).border_1().border_color(t.input)
-        .bg(t.background).text_size(12.5).text_color(t.foreground))
-      .child(v_flex().id("model-list").w_full().max_h(370).overflow_y_scrollbar().children(rows))
-      .when(list.length === 0, (el) => el.child(div().px(8).py(6).text_size(11.5).text_color(t.dim).whitespace_normal()
-        .child(searching ? "No model matches." : this.modelsFailed ? "Couldn't get the model list; Default still works."
-          : this.modelsLoaded ? "No models listed." : "Getting the model list…")));
+    this.go(cx);
+  }
+
+  // Start: the task goes to the running agent picked, or a new session starts as chosen (and the
+  // choice is remembered for next time).
+  go(cx) {
+    const c = this.choice();
+    if (!c || this.starting) return;
+    if (c.running) return this.giveTo(c.running, cx);
+    const key = c.agent.key;
+    if (MODEL_AGENTS.has(key)) this.picks[key] = { model: c.model?.id ?? null, effort: c.effort ?? null };
+    setShared(LAST_START, { agent: key, picks: this.picks });
+    this.startWith(c.agent, c.model, c.effort, cx);
   }
 
   // Opens a new tab in the project's space with the chosen agent (and model), hands it the
-  // task, and moves the task to In progress.
-  startWith(agent, model, cx) {
+  // task, and moves the task to In progress. `model`: an entry of the agent's list, `effort`: a
+  // level's name; null for either: as the agent is set up.
+  startWith(agent, model, effort, cx) {
     if (this.starting) return;
-    this.starting = model ? `Starting ${agent.name} (${model})…` : `Starting ${agent.name}…`;
+    this.starting = `Starting ${choiceText(agent.name, model, effort)}…`;
     cx.notify();
     const m = props().startMenu;
     const overlay = props().overlay;
@@ -1879,7 +2088,7 @@ export default class Board extends View {
       const direct = TASK_AS_ARGUMENT.has(agent.key);
       const extra = direct ? { task: message } : {};
       const before = new Set(panes().map((p) => p.terminal).filter(Boolean));
-      const argv = argvWithModel(agent, model);
+      const argv = argvFor(agent, model, effort);
       // A project not open in Herdr yet: a new space in its folder, named like the project.
       if (m.create) run("space.new", { name: m.spaceName, folder: m.folder, tab, argv, ...extra, machine: "" });
       else run("tab.new", { space: m.space, ...(m.folder ? { folder: m.folder } : {}), name: tab, argv, ...extra });
@@ -1934,67 +2143,222 @@ export default class Board extends View {
     });
   }
 
+  // The start window: three columns (who · model · effort), then what will start and the Start button.
   startMenu(t) {
     const m = props().startMenu;
-    const installed = (this.choices ?? []).filter((a) => a.installed && !HIDDEN_AGENTS.has(a.key));
-    if (!this.starting && m.agent) return this.modelMenu(t);
     if (this.starting) {
-      return v_flex().w_full().p(10).gap(4).bg(t.popover).text_size(12.8)
-        .child(h_flex().gap(8).items_center()
-          .child(svg("mods/workspace-chrome/spinner.svg").size(13).flex_none().text_color(t.working).spin(900))
-          .child(div().child(this.starting)))
-        .child(div().text_size(11).text_color(t.dim).whitespace_normal().child("The task is sent as soon as it's ready."));
+      return v_flex().size_full().p(24).gap(8).items_center().justify_center().rounded(8).bg(t.popover).text_size(13)
+        .child(h_flex().gap(9).items_center()
+          .child(svg("mods/workspace-chrome/spinner.svg").size(15).flex_none().text_color(t.working).spin(900))
+          .child(div().font_medium().text_color(t.foreground).child(this.starting)))
+        .child(div().text_size(11.5).text_color(t.dim).child("The task is sent as soon as it's ready."));
     }
-    const section = (text) => div().px(8).pt(6).pb(4).flex_none().text_size(11).text_color(t.dim).truncate().child(text);
-    const links = shared(LINKS) ?? {};
-    // Agents already running: the task goes into the same session.
+    const c = this.choice();
+    const who = c?.who ?? null;
+    const installed = m.canStart ? this.installedAgents() : [];
+    const running = this.runningAgents();
     const names = agentNames();
+    const links = shared(LINKS) ?? {};
     const more = m.more ?? [];
-    const running = agentChoices(m.space, m.project, m.registry).map((a) => {
+    const project = oneLine(m.project);
+    const key = c?.agent?.key ?? null;
+    const choosable = Boolean(key) && MODEL_AGENTS.has(key); // its model and effort can be set here
+    const usual = (key && this.usual[key]) || {};
+    const state = key ? this.listState[key] : null;
+
+    const title = (text) => div().w_full().px(13).pt(10).pb(4).flex_none().text_size(11).font_semibold().text_color(t.muted).child(text);
+    const heading = (text) => div().w_full().px(8).pt(8).pb(4).flex_none().text_size(11).text_color(t.dim).truncate().child(text);
+    const note = (text) => div().w_full().px(8).py(6).flex_none().whitespace_normal().text_size(11.5).text_color(t.dim).child(text);
+    const check = () => svg("mods/board/check.svg").size(13).flex_none().text_color(t.accent);
+    const aside = (text, width) => div().flex_none().max_w(width).truncate().text_size(11).text_color(t.dim).child(text);
+    const row = (id, on, height, action) => h_flex().id(id).w_full().h(height).px(8).gap(9).rounded(7).flex_none().items_center()
+      .text_color(t.foreground).cursor_pointer()
+      .when(on, (el) => el.bg(t.selected))
+      .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+      .on_click((_e, cx) => { cx.stop_propagation(); action(cx); });
+
+    // ---- who ----
+    const newRows = installed.map((a) => {
+      const on = who?.kind === "new" && who.key === a.key;
+      // What it started with last time: a click on it brings that back.
+      const p = MODEL_AGENTS.has(a.key) ? this.picks[a.key] : null;
+      const lastModel = p?.model ? (this.modelLists[a.key] ?? []).find((x) => x.id === p.model)?.name ?? p.model : null;
+      const last = [lastModel, p?.effort ? effortName(p.effort) : null].filter(Boolean).join(" · ");
+      return row(`start-${a.key}`, on, 32, (cx) => this.setWho({ kind: "new", key: a.key }, cx))
+        .child(agentIcon(a, 14, t.foreground))
+        .child(div().flex_1().min_w(0).truncate().child(a.name))
+        .when(!on && Boolean(last), (el) => el.child(aside(last, 150)))
+        .when(on, (el) => el.child(check()));
+    });
+    const runRows = running.map((a) => {
+      const on = who?.kind === "running" && who.address === a.address;
       // A board task in progress with it comes first, even when its turn ended (it may have asked something).
       const holding = Boolean(this.holding?.has(a.address));
       const now = isFree(a) && !holding;
       const color = now ? t.done : a.status === "blocked" ? t.blocked : t.working;
-      const on = links[a.address]?.title;
-      return h_flex().id(`give-${a.address}`).h(40).px(8).gap(9).rounded(7).flex_none().items_center()
-        .text_color(t.foreground).cursor_pointer().hover((el) => el.bg(t.hover))
-        .tooltip(now ? "It's free: gets the task now"
-          : holding ? "It has a task in progress: the board sends this one when that task is marked finished (goes to Review)"
-            : "It's busy: the board sends the task when its turn ends")
-        .on_click((_e, cx) => this.giveTo(a, cx))
+      const task = links[a.address]?.title;
+      return row(`give-${a.address}`, on, 42, (cx) => this.setWho({ kind: "running", address: a.address }, cx))
         .child(agentIcon(a.program, 14, t.foreground))
         .child(v_flex().flex_1().min_w(0)
           .child(h_flex().gap(6).items_center()
             .child(div().flex_1().min_w(0).truncate().child(agentLabel(a, names)))
             .child(div().flex_none().text_size(11).text_color(color).child(handHint(a, holding))))
           .child(div().w_full().truncate().text_size(11).text_color(t.dim)
-            .child([a.program?.name, a.address, a.space_name, on ? `on “${on}”` : null].filter(Boolean).join(" · "))));
+            .child([a.program?.name, a.address, a.space_name, task ? `on “${task}”` : null].filter(Boolean).join(" · "))))
+        .when(on, (el) => el.child(check()));
     });
-    return v_flex().id("start-list").size_full().p(5).bg(t.popover).text_size(12.8).overflow_y_scrollbar()
+    const whoColumn = v_flex().w(280).flex_none().min_h(0)
+      .child(title("Who does it"))
+      .child(v_flex().id("who-list").flex_1().min_h(0).w_full().px(5).pb(5).overflow_y_scrollbar()
+        .when(Boolean(m.canStart), (el) => el
+          .child(heading(m.create ? `New session · a new space for ${m.spaceName}` : `New session · a new tab in ${m.spaceName}`))
+          .children(newRows)
+          .when(installed.length === 0, (el) => el.child(note(this.failed ? "Could not check installed agents." : "Checking installed agents…"))))
+        .when(!m.canStart, (el) => el
+          .child(heading("New session"))
+          .child(note(project ? `It needs a folder for "${m.project}": set it with + Project.` : "It needs a project: give the task one.")))
+        .child(heading(project ? `Running agents of ${project} · the same session` : "Running agents · the same session"))
+        .children(runRows)
+        .when(running.length === 0, (el) => el.child(note(project ? `No agent of ${project} runs now.` : "No agent runs now."))));
+
+    // ---- model ----
+    const modelRows = [];
+    let at = -1; // the chosen row's place in the list, to bring it into view
+    const searching = Boolean(oneLine(this.modelSearch.value()));
+    if (c?.running) {
+      const a = c.running;
+      const holding = Boolean(this.holding?.has(a.address));
+      modelRows.push(note("A running session keeps the model and effort it started with."));
+      modelRows.push(note(isFree(a) && !holding ? "It's free: it gets the task now, in its session."
+        : holding ? "It has a task in progress: the board sends this one when that task is marked finished (goes to Review)."
+          : "It's busy: the board sends the task when its turn ends."));
+    } else if (c && !choosable) {
+      modelRows.push(note(`${c.agent.name} starts as it is set up: the board can't choose its model or effort.`));
+    } else if (c) {
+      if (!searching) {
+        if (!c.model) at = modelRows.length;
+        modelRows.push(row("model-default", !c.model, 30, (cx) => this.setPick({ model: null }, cx))
+          .tooltip("As the agent is set up")
+          .child(div().flex_1().min_w(0).truncate().child("Default"))
+          .when(Boolean(usual.model), (el) => el.child(aside(usual.model, 170)))
+          .when(!c.model, (el) => el.child(check())));
+      }
+      // A saved model while its list hasn't come yet.
+      if (c.model && !c.models.length) {
+        modelRows.push(row("model-saved", true, 30, () => {})
+          .child(div().flex_1().min_w(0).truncate().child(c.model.name)).child(aside("last used", 90)).child(check()));
+      }
+      const list = this.matchingModels(c.models);
+      let group = null;
+      for (const x of list) {
+        if (x.group !== group) {
+          group = x.group;
+          modelRows.push(heading(group));
+        }
+        const on = c.model?.id === x.id;
+        if (on) at = modelRows.length;
+        modelRows.push(row(`model-${x.id}`, on, 30, (cx) => this.setPick({ model: x.id }, cx))
+          .child(div().flex_1().min_w(0).truncate().child(x.name))
+          .when(Boolean(x.hint), (el) => el.child(aside(x.hint, 170)))
+          .when(on, (el) => el.child(check())));
+      }
+      if (list.length === 0) {
+        modelRows.push(note(searching ? "No model matches." : state === "failed" ? "Couldn't get the model list; Default still works."
+          : state === "ok" ? "No models listed." : "Getting the model list…"));
+      }
+      if (this.reveal && at >= 0) {
+        this.modelScroll.scroll_to_item(at);
+        this.reveal = false;
+      }
+    }
+    const modelColumn = v_flex().flex_1().min_w(0).min_h(0).border_l_1().border_color(t.border)
+      .child(title("Model"))
+      .when(this.searchShown(), (el) => el.child(div().w_full().px(8).pb(4).flex_none()
+        .child(Input.new(this.modelSearch).w_full().h(30).px(8).rounded(6).border_1().border_color(t.input)
+          .bg(t.background).text_size(12.5).text_color(t.foreground))))
+      .child(v_flex().id("model-list").track_scroll(this.modelScroll).flex_1().min_h(0).w_full().px(5).pb(5)
+        .overflow_y_scrollbar().children(modelRows));
+
+    // ---- effort ----
+    const effortRows = [];
+    if (c?.agent && choosable && c.efforts.length) {
+      // What Default gives: Codex's own setting, else the model's usual level; Claude's setting.
+      const usualEffort = usual.effort ?? (key === "codex" ? (c.model ?? c.models.find((x) => x.id === usual.model))?.usual : null) ?? null;
+      effortRows.push(row("effort-default", !c.effort, 30, (cx) => this.setPick({ effort: null }, cx))
+        .tooltip("As the agent is set up")
+        .child(div().flex_1().min_w(0).truncate().child("Default"))
+        .when(Boolean(usualEffort), (el) => el.child(aside(effortName(String(usualEffort)), 70)))
+        .when(!c.effort, (el) => el.child(check())));
+      for (const e of c.efforts) {
+        const on = c.effort === e;
+        effortRows.push(row(`effort-${e}`, on, 30, (cx) => this.setPick({ effort: e }, cx))
+          .child(div().flex_1().min_w(0).truncate().child(effortName(e)))
+          .when(on, (el) => el.child(check())));
+      }
+    } else if (c?.agent && choosable) {
+      effortRows.push(note(key === "opencode" && !c.model ? "Pick a model first: OpenCode sets effort per model."
+        : c.model && !c.models.length ? "Getting the levels…" : c.model ? "This model has no effort levels."
+          : state === "ok" || state === "failed" ? "No effort levels to choose." : "Getting the levels…"));
+    } else {
+      effortRows.push(note("—"));
+    }
+    const effortColumn = v_flex().w(180).flex_none().min_h(0).border_l_1().border_color(t.border)
+      .child(title("Effort"))
+      .child(v_flex().id("effort-list").flex_1().min_h(0).w_full().px(5).pb(5).overflow_y_scrollbar().children(effortRows));
+
+    // ---- what will start, and the button ----
+    let summary = "Nothing to start with";
+    let label = "Start";
+    if (c?.running) {
+      const a = c.running;
+      const now = isFree(a) && !this.holding?.has(a.address);
+      summary = `${agentLabel(a, names)} (${a.address}) · the same session · ${now ? "gets it now" : "it goes into its queue"}`;
+      label = now ? "Send" : "Queue";
+    } else if (c) {
+      summary = [m.create ? `New space for ${m.spaceName}` : `New tab in ${m.spaceName}`, c.agent.name,
+        ...(choosable ? [c.model ? c.model.name : "default model", c.effort ? `${effortName(c.effort)} effort` : "default effort"] : [])]
+        .join(" · ");
+    }
+    const button = (id, text, solid, action) => h_flex().id(id).h(30).px(14).gap(8).flex_none().items_center().rounded(7)
+      .border_1().text_size(12.5).font_medium().cursor_pointer()
+      .when(solid, (el) => el.bg(t.solid).border_color(t.solid).text_color(t.solid_foreground).hover((s) => s.opacity(0.88)))
+      .when(!solid, (el) => el.bg(t.raised).border_color(t.input).text_color(t.foreground).hover((s) => s.bg(t.hover)))
+      .on_click((_e, cx) => { cx.stop_propagation(); action(cx); })
+      .child(text);
+    const footer = h_flex().w_full().flex_none().px(14).py(10).gap(10).items_center()
+      .child(div().id("start-summary").flex_1().min_w(0).truncate().text_size(12.5).text_color(c ? t.foreground : t.dim).tooltip(summary)
+        .child(summary))
+      .child(button("start-cancel", "Cancel", false, () => closeOverlay(props().overlay)))
+      .child(c
+        ? button("start-go", label, true, (cx) => this.go(cx)).child(div().text_size(10.5).opacity(0.7).child("Enter"))
+        : h_flex().h(30).px(14).flex_none().items_center().rounded(7).bg(t.raised).text_size(12.5).text_color(t.dim).child(label));
+
+    const header = v_flex().w_full().flex_none().px(14).pt(12).pb(10).gap(3)
+      .child(h_flex().w_full().gap(8).items_center()
+        .child(svg("mods/board/play.svg").size(13).flex_none().text_color(t.accent))
+        .child(div().flex_none().text_size(14).font_semibold().child(more.length ? `Run ${more.length + 1} tasks` : "Start task"))
+        .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.muted).child(m.title))
+        .child(div().flex_none().text_size(11).text_color(t.dim).child("Esc")))
       // A run: what the chosen agent gets.
-      .when(more.length > 0, (el) => el.child(div().w_full().px(8).pt(6).pb(4).flex_none().whitespace_normal()
-        .text_size(11.5).text_color(t.accent)
-        .child(`${more.length + 1} tasks, one by one, starting with “${m.title.length > 40 ? `${m.title.slice(0, 40)}…` : m.title}”. Each next one starts when the one before is marked finished.`)))
-      .when(running.length > 0, (el) => el
-        .child(section(oneLine(m.project) ? `Running agents of ${oneLine(m.project)} · the same session` : "Running agents · the same session"))
-        .children(running))
-      .when(Boolean(m.canStart), (el) => el
-        .child(section(m.create ? `New space for ${m.spaceName}, with` : `New session in ${m.spaceName} with`))
-        .children(installed.map((a) => h_flex().id(`start-${a.key ?? a.name}`).h(31).px(8).gap(9).rounded(7).flex_none()
-          .items_center().text_color(t.foreground).cursor_pointer()
-          .hover((el) => el.bg(t.hover))
-          .on_click((_e, cx) => this.pickAgent(a, cx))
-          .when(MODEL_AGENTS.has(a.key), (el) => el.child(svg("mods/board/chevron-right.svg").size(12).flex_none().text_color(t.dim)))
-          .child(agentIcon(a, 14, t.foreground))
-          .child(div().flex_1().truncate().child(a.name))))
-        .when(installed.length === 0, (el) => el.child(div().px(8).py(6).text_size(11.5).text_color(t.dim)
-          .child(this.failed ? "Could not check installed agents" : "Checking installed agents…"))))
-      .when(!m.canStart, (el) => el.child(div().px(8).py(6).text_size(11).text_color(t.dim).whitespace_normal()
-        .child(oneLine(m.project) ? `A new session needs a folder for "${m.project}": set it with + Project.`
-          : "A new session needs a project: give the task one.")));
+      .when(more.length > 0, (el) => el.child(div().w_full().whitespace_normal().text_size(11.5).text_color(t.accent)
+        .child("One agent does them one by one, starting with this one. Each next task starts when the one before is marked finished.")));
+
+    return v_flex().id("start-root").track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key !== "enter") return;
+        this.enter(cx);
+        cx.stop_propagation();
+      })
+      .size_full().min_h(0).rounded(8).bg(t.popover).text_size(12.8).text_color(t.foreground)
+      .child(header)
+      .child(div().flex().flex_row().flex_1().min_h(0).w_full().border_t_1().border_b_1().border_color(t.border)
+        .child(whoColumn)
+        .child(modelColumn)
+        .child(effortColumn))
+      .child(footer);
   }
 
-  // The "Start with…" button: running agents (the same session) or a new session.
+  // The "Start with…" button: opens the start window (who, model, effort).
   // Off only when there's neither: none of the project's agents runs and the board can't tell
   // where the project lives.
   startButton(task, t, id = "start-with", compact = false) {
@@ -2003,9 +2367,10 @@ export default class Board extends View {
     const why = !oneLine(task.project)
       ? "Give the task a project first"
       : `No agent of "${task.project}" runs, and no open space or saved folder for it: set its folder with + Project`;
+    const last = target ? lastStartText() : "";
     const tip = [running ? `A running agent of ${oneLine(task.project) || "any project"} (the same session)` : null,
       target?.create ? `a new space in ${target.create.folder}` : target ? `a new tab in ${target.space?.name ?? ""}` : null]
-      .filter(Boolean).join(", or ");
+      .filter(Boolean).join(", or ") + (last ? `. Opens on the last choice: ${last}` : "");
     const on = Boolean(target) || running;
     // Saved first: a project just typed into the opened task decides the list and the place.
     const start = (cx) => { if (this.open === task.id) this.saveDetail(cx); this.openStartMenu(task, this.startTarget(task)); };

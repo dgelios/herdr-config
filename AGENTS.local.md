@@ -151,6 +151,9 @@
 
 ## Model choice in "Start with…"; Copilot hidden (2026-12-02)
 
+(The second popup described here was replaced the same day by one window: see "Start window: who, model, effort in
+one place" at the end. The model lists and the ways a model is passed still hold.)
+
 - Board "Start with…": picking Claude Code / Codex / OpenCode / Antigravity opens a second popup
   (board mod, props `startMenu.agent`): search field, "Default" (as the agent is set up), "last used"
   (shared `board.last-model`), then models grouped by provider. Lists (cached in shared
@@ -349,3 +352,34 @@ clashes with ours). Its ideas were built into our `mods/board` instead:
   Key P on the card picked with j/k still steps medium -> high -> low -> none (`PRIORITY_CYCLE`, `setPriority`).
 - To do order: queued tasks, then High, Medium, none, Low; newest first within each. Other columns keep their order.
 - Backup of the code before this: `board/code-backup/main.before-priority.js`.
+
+## Start window: who, model, effort in one place (2026-12-02)
+
+- The person asked for effort and for a more convenient "Start with…". The chain of popups (agents -> models) is
+  gone: "Start with…" (opened task, ▷ on To do cards, "Run one by one with…") opens **one dialog** (the board mod,
+  props `{startMenu}`, `kind: "dialog"`, `modal`, 800x500) with three columns and a footer:
+  - **Who does it**: "New session" (installed agents; each shows its last model · effort) and "Running agents · the same
+    session" (as before: free = send now, busy = queue). One row is always picked (`currentWho()`): the agent started
+    last time, else the first installed, else the first running agent.
+  - **Model**: Default (beside it what the agent's own settings say: `~/.claude/settings.json` `model`, Codex
+    `config.toml` `model`) and the agent's list; a search field only for long lists (over 8: OpenCode).
+  - **Effort**: Default (beside it Claude's `effortLevel` / Codex's `model_reasoning_effort`, else the model's own usual
+    level) and the levels **that model** takes. A running agent, or an agent outside `MODEL_AGENTS`: a note instead.
+  - Footer: what will start in words, Cancel, Start (Enter; "Send" / "Queue" for a running agent). With search words
+    typed, Enter first takes the first model found. Esc closes.
+- Remembered in shared `board.last-start` `{ agent, picks: { <agent key>: { model, effort } } }`, written on Start only;
+  the window opens on it, so the usual start is "Start with…" then Enter. The old `board.last-model` only seeds it.
+- How effort is passed (`argvFor(agent, model, effort)`; each checked live, the agent's screen showed the level):
+  - Claude Code: `--effort low|medium|high|xhigh|max` (any model).
+  - Codex: `-c model_reasoning_effort=<level>` (bare value, no quotes); levels per model from
+    `~/.codex/models_cache.json` `supported_reasoning_levels` (some have `ultra`).
+  - Antigravity: `agy models` lists one model once per effort (`gemini-4-hydrogen-high`). The board folds them into one
+    model with levels (`groupByEffort`, `variants`): model + effort = `--model <that listed id>`, model alone =
+    `--model <base id>`, effort alone = `--effort`. Never `--model <id with effort>` together with `--effort`: they
+    cancel each other and the agent falls back to its default (tested).
+  - OpenCode: `"model": "provider/model#level"` in the inline config (needs `--standalone`, as before). Models and their
+    levels ("variants") come from `opencode api GET /api/model` (JSON, about half a second; ids match `opencode models`,
+    which stays as the fallback without levels). No effort without a model.
+- Not tried by hand by the agent that built it (it can't click in the window): clicks on rows and Enter. Screenshots
+  of every state were checked through a throwaway mod that opened the dialog with test props (removed afterwards).
+- Backup of the code before this: `board/code-backup/main.before-effort.js`.
