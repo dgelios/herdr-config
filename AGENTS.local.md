@@ -330,7 +330,7 @@ clashes with ours). Its ideas were built into our `mods/board` instead:
   Herdr update; on a rebase conflict that touches only `AGENTS.md`, `sync.ps1` keeps this computer's copy.
 - A new personal mod or layout must be named `my-*` (or get a line in `.gitignore`), or it won't sync.
 - `sync.ps1` commits everything ("Sync from <COMPUTERNAME>"), pulls with rebase (`--autostash`) and pushes.
-  It runs by itself, hidden, at logon and every 15 minutes: Windows task "Herdr settings sync", registered by
+  It runs by itself, hidden, at logon and every 3 hours (the person found 15 minutes too often): Windows task "Herdr settings sync", registered by
   `sync-schedule.ps1` (run once per computer; `conhost --headless pwsh ... -Quiet`). The person wanted the repo
   updated often, half-done work included. Log: `sync.log` (not synced); a failure in the background shows a
   Windows notification. Don't commit or push on your own beyond that; running `sync.ps1` when asked is fine. `README.md` has the new-computer steps (in Ukrainian).

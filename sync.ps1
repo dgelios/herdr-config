@@ -1,6 +1,6 @@
 # Sync Herdr settings with GitHub: save local changes, take the other computer's, push.
 # Run by hand:  & "$HOME\.config\herdr-app\sync.ps1"
-# Runs by itself every 15 minutes (see sync-schedule.ps1). Log: sync.log (not synced).
+# Runs by itself at logon and every 3 hours (see sync-schedule.ps1). Log: sync.log (not synced).
 param([switch]$Quiet)
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
