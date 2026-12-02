@@ -1,7 +1,7 @@
 ---
 title: Ідея для борди: зробити можливість вибирати список тікетів, які будуть робитись один з обним.
 project: herdr-app
-column: review
+column: done
 created: 1796245620216
 agent: t41
 ---

@@ -11,6 +11,8 @@
 // its checkboxes ("5/7"), and in Review show the agent's closing "### Result" block.
 // The same session: "Start with…" also lists running agents (a free one gets the task now, a busy one
 // queues it: "queued: t17", sent by the board when its turn ends), and "+" on an agent's card gives it a new small task.
+// Priority ("priority: high" / "low" / "none" in the header; no line: medium, the default): a colored pill on the card
+// (a click opens a dropdown, P steps through), the same dropdown in the opened task; To do lists high, medium, none, low.
 // A run: tick several To do cards (they show "Queue 1", "Queue 2"… in the order ticked), then "Run one by one with…":
 // one agent gets the first, the rest wait in its queue. A queue moves only on a clear signal: the task before
 // left In progress (the agent set "column: review" itself, or the person pressed Review). An agent that just
@@ -43,7 +45,33 @@ const COLUMN_ALIASES = {
 const NARROW = 760; // вужче за це колонки стають одна під одною
 // queued / queued_at: a task in To do waiting for a running agent (sent when it's free);
 // started: when the board handed the task to an agent that was already running.
-const KNOWN_KEYS = ["title", "project", "column", "created", "agent", "queued", "queued_at", "started"];
+const KNOWN_KEYS = ["title", "project", "column", "created", "priority", "agent", "queued", "queued_at", "started"];
+// priority: high / medium / low / none. A task without the line is medium: the default, never written.
+// "none" is a priority taken off on purpose. High is red, medium yellow, low light blue.
+// To do lists high, medium, tasks with none, then low.
+const PRIORITIES = [
+  { id: "high", title: "High", icon: "prio-high" },
+  { id: "medium", title: "Medium", icon: "prio-normal" },
+  { id: "low", title: "Low", icon: "prio-low" },
+];
+const NO_PRIORITY = { id: "none", title: "No priority", icon: "prio-none" };
+const DEFAULT_PRIORITY = "medium";
+const PRIORITY_RANK = { high: 0, medium: 1, none: 2, low: 3 };
+// The P key steps a card's priority through these: from the default, High is one press away.
+const PRIORITY_CYCLE = { medium: "high", high: "low", low: "none", none: "medium" };
+// What people (or agents) might write in the header instead of the exact words.
+const PRIORITY_ALIASES = {
+  high: "high", h: "high", hi: "high", urgent: "high", critical: "high", p1: "high", "високий": "high", "висока": "high", "терміново": "high",
+  medium: "medium", normal: "medium", med: "medium", p2: "medium", "звичайний": "medium", "середній": "medium",
+  none: "none", no: "none", "-": "none", "без": "none", "немає": "none",
+  low: "low", l: "low", lo: "low", minor: "low", p3: "low", "низький": "low", "низька": "low",
+};
+// "high" | "medium" | "low" | "none"; a task that doesn't say is medium.
+const priorityOf = (task) => (PRIORITY_RANK[task?.priority] != null ? task.priority : DEFAULT_PRIORITY);
+const priorityDef = (id) => PRIORITIES.find((p) => p.id === id) ?? NO_PRIORITY;
+// The person's colors: high red, medium yellowish, low light blue (the theme's terminal colors).
+const priorityColor = (id, t) => (id === "high" ? t.ansi1 ?? t.blocked : id === "medium" ? t.ansi3 ?? t.working
+  : id === "low" ? t.ansi6 ?? t.ansi4 ?? t.muted : t.muted);
 const ADDRESS_RE = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?$/;
 
 // Written into every task file, right under the header: the instructions an agent sees.
@@ -189,6 +217,7 @@ function parseTask(id, text) {
     project: oneLine(meta.project),
     column: COLUMN_ALIASES[oneLine(meta.column).toLowerCase()] ?? "todo",
     created: Number.isFinite(created) ? created : 0,
+    priority: PRIORITY_ALIASES[oneLine(meta.priority).toLowerCase()] ?? DEFAULT_PRIORITY,
     // The terminal working on it ("t17", "vps/t7"); empty while nobody does.
     agent: ADDRESS_RE.test(oneLine(meta.agent)) ? oneLine(meta.agent) : "",
     // The running agent it waits for (To do only), and since when.
@@ -207,6 +236,7 @@ function serializeTask(task) {
     `project:${oneLine(task.project) ? ` ${oneLine(task.project)}` : ""}`,
     `column: ${task.column}`,
     `created: ${task.created}`,
+    ...(priorityOf(task) !== DEFAULT_PRIORITY ? [`priority: ${priorityOf(task)}`] : []),
     ...(oneLine(task.agent) ? [`agent: ${oneLine(task.agent)}`] : []),
     // A queue only means something in To do: a task that moved on drops it.
     ...(task.column === "todo" && oneLine(task.queued) ? [`queued: ${oneLine(task.queued)}`, `queued_at: ${task.queuedAt || Date.now()}`] : []),
@@ -611,6 +641,8 @@ export default class Board extends View {
     if (props()?.startMenu) return this.initStartMenu(cx);
     // ...and the "New task for this agent" popup (props.quickTask).
     if (props()?.quickTask) return this.initQuickTask(cx);
+    // ...and the priority dropdown (props.priorityMenu): a short list, nothing to prepare.
+    if (props()?.priorityMenu) return;
     this.dir = `${appHome()}/board`;
     this.tasksDir = `${this.dir}/tasks`;
     this.tasks = [];
@@ -1298,10 +1330,11 @@ export default class Board extends View {
       // Waiting the longest first.
       if (ka === 0) return (states.get(a.id)?.since ?? 0) - (states.get(b.id)?.since ?? 0);
       if (a.column === "todo" && b.column === "todo") {
-        // Queues on top, each in the order its tasks go; then the newest first.
+        // Queues on top, each in the order its tasks go; then by priority (high, normal, low),
+        // the newest first within each.
         if (Boolean(a.queued) !== Boolean(b.queued)) return a.queued ? -1 : 1;
         if (a.queued) return a.queued.localeCompare(b.queued) || (a.queuedAt || a.created) - (b.queuedAt || b.created) || a.id.localeCompare(b.id);
-        return b.created - a.created || b.id.localeCompare(a.id);
+        return PRIORITY_RANK[priorityOf(a)] - PRIORITY_RANK[priorityOf(b)] || b.created - a.created || b.id.localeCompare(a.id);
       }
       return 0;
     });
@@ -1519,6 +1552,13 @@ export default class Board extends View {
     task.column = column; // одразу на екрані; файл слідом
     cx.notify();
     this.act(cx, () => this.update(task.id, (t) => { t.column = column; }));
+  }
+
+  setPriority(task, priority, cx) {
+    if (PRIORITY_RANK[priority] == null || priorityOf(task) === priority) return;
+    task.priority = priority; // одразу на екрані; файл слідом
+    cx.notify();
+    this.act(cx, () => this.update(task.id, (t) => { t.priority = priority; }));
   }
 
   remove(task, cx) {
@@ -2206,6 +2246,8 @@ export default class Board extends View {
     else if (k === "escape" && this.focusMode) this.setFocusMode(false, cx);
     // X: the card in or out of the run; Esc drops the whole pick.
     else if (k === "x" && task && task.column === "todo" && !task.queued) this.togglePick(task, cx);
+    // P: the card's priority, medium -> high -> low -> none -> medium.
+    else if (k === "p" && task && task.column !== "done") this.setPriority(task, PRIORITY_CYCLE[priorityOf(task)], cx);
     else if (k === "escape" && this.pickedTasks().length) { this.picked = []; cx.notify(); }
     else if (k === "enter" && task) {
       if (task.agent && task.column !== "done") this.goToAgent(task, cx);
@@ -2384,6 +2426,73 @@ export default class Board extends View {
       .child(this.iconButton(id, "x", t, t.blocked, (cx) => this.unqueue(task, cx), "Take it out of the queue"));
   }
 
+  // A task's priority, and the way to change it: a click opens a dropdown (High, Medium, Low, No priority).
+  // Each priority is a pill in its color; without one, a quiet flag. `big`: the opened task's.
+  priorityButton(task, t, id, big = false) {
+    const p = priorityOf(task);
+    const def = priorityDef(p);
+    const open = (_e, cx) => { cx.stop_propagation(); this.openPriorityMenu(task); };
+    const none = p === "none";
+    if (none && !big) return this.iconButton(id, def.icon, t, null, () => this.openPriorityMenu(task), "No priority · click to choose");
+    const c = none ? t.muted : priorityColor(p, t);
+    return h_flex().id(id).h(big ? 26 : 18).px(big ? 9 : 6).gap(big ? 6 : 3).flex_none().items_center().rounded(big ? 6 : 4)
+      .when(!none, (el) => el.bg(c + "26"))
+      .when(big, (el) => el.border_1().border_color(none ? t.border : c + "80"))
+      .text_size(big ? 12 : 11).font_semibold().text_color(c).cursor_pointer()
+      .hover((s) => s.bg(none ? t.hover : c + "40"))
+      .tooltip(`Priority: ${def.title} · click to change`)
+      .on_click(open)
+      .child(svg(`mods/board/${def.icon}.svg`).size(big ? 13 : 12).flex_none())
+      .child(def.title)
+      .child(svg("mods/board/chevron-down.svg").size(big ? 12 : 10).flex_none());
+  }
+
+  // The dropdown under a priority pill: the board mod itself, as a popup (props.priorityMenu).
+  openPriorityMenu(task) {
+    openOverlay({
+      mod: "board",
+      kind: "popup",
+      width: 190,
+      height: 144,
+      props: { priorityMenu: { id: task.id, file: this.path(task.id), current: priorityOf(task) } },
+    });
+  }
+
+  // A priority picked in the dropdown: written into the task's file (the board shows it from there).
+  pickPriority(priority, cx) {
+    if (this.saving) return;
+    this.saving = true;
+    const m = props().priorityMenu;
+    const overlay = props().overlay;
+    cx.spawn(async () => {
+      const file = await taskFile(m.id, m.file);
+      let same = false;
+      const ok = await writeTask(file, m.id, (t) => {
+        if (priorityOf(t) === priority) { same = true; return false; }
+        t.priority = priority;
+      });
+      if (!ok && !same) notify({ title: "Couldn't save the priority", body: shownPath(file), level: "warning", timeout: 5000 });
+      closeOverlay(overlay);
+    });
+  }
+
+  priorityMenu(t) {
+    const m = props().priorityMenu;
+    const row = (p) => {
+      const c = p.id === "none" ? t.muted : priorityColor(p.id, t);
+      return h_flex().id(`prio-pick-${p.id}`).h(30).px(8).gap(8).rounded(6).flex_none().items_center()
+        .cursor_pointer().hover((el) => el.bg(t.hover))
+        .on_click((_e, cx) => this.pickPriority(p.id, cx))
+        .child(svg(`mods/board/${p.icon}.svg`).size(14).flex_none().text_color(c))
+        .child(div().flex_1().min_w(0).truncate().font_medium().text_color(c).child(p.title))
+        .when(m.current === p.id, (el) => el.child(svg("mods/board/check.svg").size(13).flex_none().text_color(t.foreground)));
+    };
+    return v_flex().w_full().p(5).bg(t.popover).text_size(12.8)
+      .children(PRIORITIES.map(row))
+      .child(div().h(1).mx(6).my(3).flex_none().bg(t.border))
+      .child(row(NO_PRIORITY));
+  }
+
   // "Queue 2": a task's place in a run. `planned`: ticked, not handed to an agent yet (outlined).
   queueBadge(n, planned, t) {
     return div().flex_none().h(18).px(6).rounded(4).border_1().border_color(planned ? t.accent : "#00000000")
@@ -2471,7 +2580,9 @@ export default class Board extends View {
           // Reviewed and accepted: done.
           ? solid("Done", "check", t.done, "done")
           : null;
-    const bar = this.kindColor(kind, t);
+    // The bar on the left: the agent's state; without one, a high priority shows there in red.
+    const prio = priorityOf(task);
+    const bar = this.kindColor(kind, t) ?? (!done && prio === "high" ? priorityColor(prio, t) : null);
     const picked = this.sel === task.id;
     const faded = this.focusMode && kind !== "you";
     // A run: To do cards can be ticked ("Queue 1", "Queue 2"… in the order ticked); once handed to
@@ -2485,8 +2596,9 @@ export default class Board extends View {
     const content = v_flex().flex_1().min_w(0).gap(6).p(10)
       .child(div().w_full().flex().flex_row().gap(8)
         .when(pickable, (el) => el.child(this.pickBox(task, tickAt >= 0, t)))
+        // A low priority waiting in To do steps back: its title is quieter.
         .child(div().flex_1().min_w(0).whitespace_normal().text_size(13).font_medium()
-          .text_color(done ? t.muted : t.foreground).when(done, (el) => el.line_through())
+          .text_color(done || (prio === "low" && col.id === "todo") ? t.muted : t.foreground).when(done, (el) => el.line_through())
           .child(task.title))
         .when(queueNo > 0, (el) => el.child(this.queueBadge(queueNo, tickAt >= 0, t))))
       .when(Boolean(state) && !done, (el) => el.child(this.agentLine(state, t, kind === "review" ? "review" : null)))
@@ -2502,6 +2614,7 @@ export default class Board extends View {
       .when(Boolean(result) && kind !== "you", (el) => el.child(this.resultBox(shortResult(result), task, t, `result-${task.id}`, { muted: done })))
       .child(h_flex().w_full().gap(4).items_center().flex_wrap()
         .when(ci > 0, (el) => el.child(this.iconButton(`back-${task.id}`, "chevron-left", t, null, (cx) => this.setColumn(task, COLUMN_IDS[ci - 1], cx), "Move back")))
+        .when(!done, (el) => el.child(this.priorityButton(task, t, `prio-${task.id}`)))
         .when(count.total > 0, (el) => el.child(this.checkBadge(count, t, `count-${task.id}`)))
         .when(this.filter == null && Boolean(task.project), (el) => el.child(this.projectBadge(task.project, t)))
         .child(div().flex_1())
@@ -2585,6 +2698,10 @@ export default class Board extends View {
       .child(this.iconButton("copy-open", "link", t, null, (cx) => this.copyLink(task, cx), "Copy task link for an agent"))
       .child(this.deleteButton(task, t, "del-open"));
     const label = (s) => div().flex_none().text_size(11.5).font_medium().text_color(t.dim).child(s);
+    // Priority: the same dropdown as on the card.
+    const priority = h_flex().w_full().gap(8).items_center().flex_none()
+      .child(label("Priority"))
+      .child(this.priorityButton(task, t, "prio-open", true));
     // Projects to pick with one click: the board's and the spaces' names.
     const current = oneLine(this.projectInput.value());
     const known = new Set(this.projects());
@@ -2660,6 +2777,7 @@ export default class Board extends View {
     return v_flex().id("detail").w_full().flex_1().min_h(0).gap(8)
       .child(top)
       .when(narrow, (el) => el.child(status))
+      .child(priority)
       .when(Boolean(agentRow), (el) => el.child(agentRow))
       .when(Boolean(queueRow), (el) => el.child(queueRow))
       .child(v_flex().id("detail-scroll").w_full().flex_1().min_h(0).overflow_y_scrollbar().child(fields));
@@ -2669,6 +2787,7 @@ export default class Board extends View {
     const t = theme();
     if (props()?.startMenu) return this.startMenu(t);
     if (props()?.quickTask) return this.quickTaskView(t);
+    if (props()?.priorityMenu) return this.priorityMenu(t);
     const zoom = Number(settings()?.zoom) || 1;
     const narrow = this.width > 0 && this.width / zoom < NARROW;
     const open = this.visible().filter((x) => x.column !== "done").length;
@@ -2693,7 +2812,7 @@ export default class Board extends View {
       .when(checks > 0, (el) => el.child(div().text_size(12).font_medium().text_color(reviewColor(t)).child(`${checks} to review`)))
       .child(div().flex_1())
       .when(!shown && !narrow, (el) => el.child(div().text_size(11).text_color(t.dim)
-        .child("j/k move · Enter go to agent · O open · X pick · F focus")))
+        .child("j/k move · Enter go to agent · O open · X pick · P priority · F focus")))
       .when(!shown, (el) => el.child(focusButton));
 
     // NEXT MOVE: the task that has waited for the person the longest.
