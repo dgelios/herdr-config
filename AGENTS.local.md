@@ -420,3 +420,47 @@ clashes with ours). Its ideas were built into our `mods/board` instead:
   shared `board.model-lists`, `agentChoices()` reads panes/agents). Now `memo(key, f)` caches such per-draw answers
   (`drawCache`, only during `render`), the card builds its start/go buttons once, `agentStates` calls `panes()` once.
   Measured 45 → 11 ms with 21 tasks. Keep per-card work cheap; anything the same for every card goes through `memo`.
+
+## Agents that quit but left their shell open (2026-12-03)
+
+- Agents start as `pwsh -NoExit -Command "& 'claude' …"`. When the agent ends, PowerShell stays and Herdr keeps the agent's
+  last status ("idle"), so `agents()` still lists it as a free agent (a Windows limit of herdr-core, see `hc --skill`).
+- The board tells them apart: `quitAddresses()` in `mods/board/main.js` — a live terminal whose `foreground` is its own first
+  process (`foreground.pid === pid`) and a shell (`SHELLS`: pwsh, powershell, cmd, bash…). While an agent runs a tool its own
+  process stays in front (checked for claude.exe, opencode.exe, agy.exe). Herdr sees the change in under a second.
+- `liveAgents()` (agents() without those) is used for: the queue (`dispatchQueue`, plus a re-check before sending), "Start with…"
+  running agents (`agentChoices`), "New task for it", card states (`agentStates`: shows "agent exited", no auto-move to Review),
+  queue lines ("agent quit: take it out, start it again"). `handOver` refuses such an agent ("quit" outcome, a toast).
+  Names (`agentNames`), `warnHeld`, `autoLink` and the new-session wait still use plain `agents()`.
+- Tested live with a fake agent (node printing OSC 7501, then exiting into PowerShell): a queued task stayed queued 25 s; once the
+  agent ran again in the same terminal, the queue sent it at once. Backup: `board/code-backup/main.before-exited.js`.
+- The sidebar Agents list (`mods/my-agents`) still shows such terminals as agents (a To do card was added for it).
+
+## Tasks whose agent is gone: "without agent", Continue with…, resume (2026-12-03)
+
+- A task In progress whose `agent:` terminal is closed or quit back to its shell is "lost" (`kindOf` -> `"lost"`, red =
+  theme `ansi1`, `lostColor`): red bar and border, a "NOBODY WORKS ON IT" box with **Continue with…** and **Back to To do**,
+  "N without agent" in the board header and the In progress column, NEXT MOVE when no agent waits for an answer, sorted right
+  after "needs you", Focus mode keeps it. Grace: an agent started less than 90 s ago (`started:`) shows "starting", not lost.
+- Moving any task to To do (any button) releases its agent: `agent:` goes to the new header line `past_agents: t3w, t59`
+  (`setAgent` / `releaseAgent`, also used by every hand-over), so who worked on it isn't lost. The opened task shows
+  "Worked on it before: …".
+- `session: claude:<uuid>`: the board now starts Claude Code with `--session-id <uuid>` and writes it; hand-overs to running
+  agents clear it (their conversation is found by search instead).
+- Continue mode of the start window (`openStartMenu(..., cont)`, props `startMenu.cont`; on for any task someone worked on,
+  so its button reads "Continue with…"): header "Continue task", the first message is `continueMessage` (read the file and
+  Progress first, then go on). On top: "Its earlier conversation · resume it" — `findConversation()`: the known `session:` file,
+  else a PowerShell search of `~/.claude/projects` and `~/.codex/sessions` (*.jsonl changed since the task was created, that
+  name `--<id>.md`), each checked by `handedIn()`: the task must come in a typed user message, not a tool's output. Resume =
+  `claude … --resume <id>` / `codex resume --no-daemon … <id>`, in the folder the conversation started in, with
+  `resumeMessage`. The tasks queued for the gone agent go along (`openContinue` passes them as `more`).
+- A queue whose agent is gone: one toast per agent (shared `board.lost-queues`, skipped for terminals under 2 min old); the
+  first queued card has ▷ "Give these N to another agent…" (2+) and × "Take all out".
+- Tested live (Haiku only): lost cards, NEXT MOVE, the queue toast; a Claude conversation resumed from the board (it saw its old
+  history, got the message, set `column: review`); a new continue session got `--session-id` and the message; both files got
+  `past_agents`, `session`, the new `agent`. The search found the right conversation out of 8 that mention a task id, in about
+  0.7 s. Codex resume was not tried with a real Codex conversation (none had a board task); its file format was checked.
+  Clicks themselves weren't tried (an agent can't click): the window was opened and started through a temporary test hook.
+  Backup: `board/code-backup/main.before-lost.js`.
+- Mind: a mod folder must get its `mod.json` before `main.js`, or Herdr docks it into the shown layout (happened with a test mod;
+  `layouts/my-main.json` was restored from git).

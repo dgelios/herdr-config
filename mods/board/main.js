@@ -49,7 +49,10 @@ const COLUMN_ALIASES = {
 const NARROW = 760; // вужче за це колонки стають одна під одною
 // queued / queued_at: a task in To do waiting for a running agent (sent when it's free);
 // started: when the board handed the task to an agent that was already running.
-const KNOWN_KEYS = ["title", "project", "column", "created", "priority", "agent", "queued", "queued_at", "started"];
+// session: the agent's own conversation ("claude:<id>", "codex:<id>"), when the board knows it, so
+// Continue can resume it; past_agents: the terminals that worked on it before the current one.
+const KNOWN_KEYS = ["title", "project", "column", "created", "priority", "agent", "queued", "queued_at", "started", "session", "past_agents"];
+const SESSION_RE = /^(claude|codex):[A-Za-z0-9-]+$/;
 // priority: high / medium / low / none. A task without the line is medium: the default, never written.
 // "none" is a priority taken off on purpose. High is red, medium yellow, low light blue.
 // To do lists high, medium, tasks with none, then low.
@@ -230,6 +233,10 @@ function parseTask(id, text) {
     queued: ADDRESS_RE.test(oneLine(meta.queued)) ? oneLine(meta.queued) : "",
     queuedAt: Number(meta.queued_at) || 0,
     started: Number(meta.started) || 0,
+    // The agent's conversation ("claude:<uuid>"), when known: Continue can resume it.
+    session: SESSION_RE.test(oneLine(meta.session)) ? oneLine(meta.session) : "",
+    // Who worked on it before the current agent, oldest first.
+    pastAgents: oneLine(meta.past_agents).split(/[\s,]+/).filter((x) => x && ADDRESS_RE.test(x)),
     description,
     progress,
     extra,
@@ -244,6 +251,8 @@ function serializeTask(task) {
     `created: ${task.created}`,
     ...(priorityOf(task) !== DEFAULT_PRIORITY ? [`priority: ${priorityOf(task)}`] : []),
     ...(oneLine(task.agent) ? [`agent: ${oneLine(task.agent)}`] : []),
+    ...(task.pastAgents?.length ? [`past_agents: ${task.pastAgents.join(", ")}`] : []),
+    ...(oneLine(task.session) ? [`session: ${oneLine(task.session)}`] : []),
     // A queue only means something in To do: a task that moved on drops it.
     ...(task.column === "todo" && oneLine(task.queued) ? [`queued: ${oneLine(task.queued)}`, `queued_at: ${task.queuedAt || Date.now()}`] : []),
     ...(task.started && task.column !== "todo" ? [`started: ${task.started}`] : []),
@@ -497,10 +506,176 @@ const startMessage = (shownPath, queue = false) => `Herdr task: ${shownPath} - r
   (queue ? " It is one of a queue: the next task starts only after you set column: review in the header of this file, " +
     "so do that only when this task is completely finished. If you need an answer from the person first, ask and leave the column as it is." : "");
 
+// A task someone already worked on: the new agent goes on from where the last one stopped.
+const continueMessage = (shownPath, queue = false) => `Herdr task: ${shownPath} - continue this task. ` +
+  "An earlier session worked on it and has ended. Read this file first, its Progress section says what is already done, " +
+  "check the current state of the work, then go on from there." +
+  (queue ? " It is one of a queue: the next task starts only after you set column: review in the header of this file, " +
+    "so do that only when this task is completely finished. If you need an answer from the person first, ask and leave the column as it is." : "");
+
+// The same conversation, resumed after its terminal ended.
+const resumeMessage = (shownPath, queue = false) => `Herdr task: ${shownPath} - this conversation was cut off before the task was finished ` +
+  "and has been resumed. Read the task file again, its Progress section first, check the current state of the work, then continue." +
+  (queue ? " The next task in the queue starts only after you set column: review in the header of that file." : "");
+
+// ---------- the agent's own conversation: found again, resumed ----------
+
+// Where Claude Code keeps its conversations: one .jsonl file each, in a folder per working folder.
+const claudeProjects = () => `${home()}/.claude/projects`;
+
+// A conversation file's own id and the folder it started in. `kind`: "claude" | "codex".
+function sessionStart(line, kind) {
+  try {
+    const o = JSON.parse(line);
+    if (kind === "codex") return o.type === "session_meta" && o.payload?.id ? { session: o.payload.id, cwd: o.payload.cwd ?? null } : null;
+    return o.cwd && o.sessionId ? { session: o.sessionId, cwd: o.cwd } : null;
+  } catch { return null; }
+}
+
+// Was the task handed over in this conversation, as a message typed in (not a tool's output that
+// merely shows the file)? Then the conversation's id, its folder and when the task came; else null.
+function handedIn(text, id, kind) {
+  const handed = new RegExp(`(^|\\n)[ \\t]*(?:<hc[^>]*>)?Herdr task: [^\\n]*--${id}\\.md`);
+  let start = null;
+  let at = null;
+  for (const line of String(text ?? "").split("\n")) {
+    if (!start && line.includes(kind === "codex" ? '"session_meta"' : '"cwd"')) start = sessionStart(line, kind);
+    if (!line.includes(`--${id}.md`)) continue;
+    let o;
+    try { o = JSON.parse(line); } catch { continue; }
+    let texts = [];
+    if (kind === "claude") {
+      if (o.type !== "user" || o.isSidechain || o.isMeta) continue;
+      const c = o.message?.content;
+      texts = typeof c === "string" ? [c] : Array.isArray(c) ? c.filter((x) => x?.type === "text").map((x) => x.text) : [];
+    } else {
+      const m = o.payload;
+      if (o.type !== "response_item" || m?.type !== "message" || m.role !== "user") continue;
+      texts = (m.content ?? []).filter((x) => x?.type === "input_text").map((x) => x.text);
+    }
+    if (texts.some((x) => handed.test(String(x)))) at = Date.parse(o.timestamp) || 0;
+  }
+  return at != null && start ? { ...start, handed: at } : null;
+}
+
+// The conversation files that name the task, newest first (Windows: PowerShell does the search,
+// in under a second over a few hundred files). Lines "<ms>\t<path>".
+const findScript = (id, since) => [
+  `$after = [DateTimeOffset]::FromUnixTimeMilliseconds(${Math.max(0, Math.floor(since))}).LocalDateTime`,
+  `$roots = @("$HOME\\.claude\\projects", "$HOME\\.codex\\sessions") | Where-Object { Test-Path -LiteralPath $_ }`,
+  "if (-not $roots) { return }",
+  "Get-ChildItem -LiteralPath $roots -Recurse -Filter *.jsonl -File -ErrorAction SilentlyContinue |",
+  "  Where-Object { $_.LastWriteTime -ge $after -and $_.FullName -notlike '*\\subagents\\*' } |",
+  "  Sort-Object LastWriteTime -Descending |",
+  `  Where-Object { Select-String -LiteralPath $_.FullName -SimpleMatch -Pattern '--${id}.md' -Quiet } |`,
+  "  Select-Object -First 6 |",
+  '  ForEach-Object { "{0}`t{1}" -f ([DateTimeOffset]$_.LastWriteTime).ToUnixTimeMilliseconds(), $_.FullName }',
+].join("\n");
+
+// The task's latest conversation that can be resumed: { agent: "claude" | "codex", session, cwd,
+// handed, at }, or null (deleted, never handed over, or an agent whose conversations the board
+// can't read). `task`: { id, session, created }.
+async function findConversation(task) {
+  // Started by the board: it gave Claude Code that conversation id. Is the file still there?
+  const known = /^claude:(.+)$/.exec(task.session ?? "");
+  if (known) {
+    try {
+      for (const entry of await fs.readdir(claudeProjects())) {
+        const file = `${claudeProjects()}/${String(entry).split(/[\\/]/).pop()}/${known[1]}.jsonl`;
+        if (!(await fs.exists(file))) continue;
+        const text = await readTextFile(file);
+        const first = String(text ?? "").split("\n").map((l) => (l.includes('"cwd"') ? sessionStart(l, "claude") : null)).find(Boolean);
+        if (first) return { agent: "claude", session: known[1], cwd: first.cwd, handed: task.started || 0, at: 0 };
+      }
+    } catch {}
+  }
+  if (!onWindows() || !/^[a-z0-9]+$/.test(task.id ?? "")) return null;
+  let r = null;
+  try {
+    r = await exec("pwsh", ["-NoLogo", "-NoProfile", "-Command", findScript(task.id, (task.created || 0) - 600000)], { timeout: 30000 });
+  } catch { return null; }
+  for (const line of String(r?.stdout ?? "").split(/\r?\n/)) {
+    const [ms, file] = line.split("\t");
+    if (!file) continue;
+    const kind = /[\\/]\.codex[\\/]/.test(file) ? "codex" : "claude";
+    let text = null;
+    try { text = await readTextFile(file.trim()); } catch {}
+    const hit = text && handedIn(text, task.id, kind);
+    if (hit) return { agent: kind, session: hit.session, cwd: hit.cwd, handed: hit.handed, at: Number(ms) || 0 };
+  }
+  return null;
+}
+
+// The command that resumes a conversation (with a model and an effort, as argvFor).
+function resumeArgv(agent, model, effort, session) {
+  if (agent.key === "codex") {
+    const run = agent.run ?? ["codex"];
+    // Codex: `codex resume [--no-daemon] [options] <id> [prompt]`.
+    return [run[0], "resume", ...run.slice(1), ...argvFor(agent, model, effort).slice(run.length), session];
+  }
+  return [...argvFor(agent, model, effort), "--resume", session];
+}
+
+// A new conversation id for Claude Code (`--session-id`): the board knows it from the start.
+function newUuid() {
+  const own = globalThis.crypto?.randomUUID?.();
+  if (own) return own;
+  const h = [...Array(32)].map(() => Math.floor(Math.random() * 16).toString(16));
+  h[12] = "4";
+  h[16] = (8 + Math.floor(Math.random() * 4)).toString(16);
+  const x = h.join("");
+  return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20)}`;
+}
+
+// Has anyone worked on it before? Then a new agent continues it rather than starts it.
+const workedOn = (task) => Boolean(task?.agent) || (task?.pastAgents?.length ?? 0) > 0;
+
+// A new agent takes the task; the one before goes to past_agents, so who worked on it isn't lost.
+function setAgent(t, address) {
+  const before = oneLine(t.agent);
+  if (before && before !== address) t.pastAgents = [...(t.pastAgents ?? []).filter((x) => x !== before && x !== address), before].slice(-10);
+  t.agent = address;
+}
+
+// Nobody works on it now (back in To do): its agent becomes history.
+function releaseAgent(t) {
+  setAgent(t, "");
+  t.started = 0;
+}
+
 // ---------- the same session: tasks for agents that already run ----------
 
 // Free for a new task: its turn ended (looked at or not).
 const isFree = (a) => a?.status === "idle" || a?.status === "done";
+
+// Shells agents run inside (a name without ".exe", lower case).
+const SHELLS = new Set(["pwsh", "powershell", "cmd", "bash", "zsh", "fish", "sh", "dash", "ksh", "tcsh", "csh", "nu", "elvish", "xonsh"]);
+
+// Terminals whose agent has quit while the shell around it stayed open. Agents start as
+// `pwsh -NoExit -Command "& 'claude' …"`, and when the agent ends, Herdr keeps its last status
+// ("idle"), so the board would take it for a free agent and type tasks into PowerShell.
+// The sign: the terminal's own first process, a shell, is back in front (herdr-core's
+// `foreground`). While an agent runs a tool, its own process stays in front (checked:
+// claude.exe, opencode.exe, agy.exe), so a shell in front with another pid isn't this.
+function quitAddresses(all = terminals()) {
+  const out = new Set();
+  for (const x of all) {
+    const fg = x.foreground;
+    if (x.state !== "live" || !fg || fg.pid == null || fg.pid !== x.pid) continue;
+    if (SHELLS.has(String(fg.name ?? "").toLowerCase().replace(/\.exe$/, ""))) out.add(x.address);
+  }
+  return out;
+}
+
+// Agents that really run: Herdr's list without the ones that quit back to their shell.
+function liveAgents(quit = quitAddresses()) {
+  return agents().filter((a) => !quit.has(a.address));
+}
+
+// Why an agent the board knew isn't there now, for toasts.
+const goneBody = (address) => (quitAddresses().has(address)
+  ? `The agent in ${address} has quit (its shell is still open). Start the task with a new session.`
+  : `Its terminal (${address}) is closed.`);
 
 // ---- agents' names exactly as the Agents list (mods/my-agents, grouped by space) shows them ----
 // Keep in step with mods/my-agents/main.js: clean(), leadPanes(), title() and the labels in render().
@@ -625,7 +800,9 @@ async function writeTask(file, id, change, create = null) {
 // Gives a task to an agent that already runs: typed into its session now when it's free,
 // else into its queue (the board sends it when the agent's turn ends).
 // "sent" | "queued" | "unsent" (the file says so, but typing it in failed) | "failed".
-async function handOver(file, id, a, create = null, queue = false) {
+async function handOver(file, id, a, create = null, queue = false, cont = false) {
+  // An agent that quit while the window was open: nothing goes to its shell.
+  if (quitAddresses().has(a.address)) return "quit";
   // Now only when it's free and has nothing of the board unfinished: a task in progress with it
   // comes first (it may have stopped with a question), and so does the queue behind that task.
   const now = isFree(a) && !(await holdingAgents(id)).has(a.address);
@@ -634,14 +811,16 @@ async function handOver(file, id, a, create = null, queue = false) {
     t.queuedAt = now ? 0 : Date.now();
     t.column = now ? "doing" : "todo";
     if (now) {
-      t.agent = a.address;
+      setAgent(t, a.address);
+      // Its conversation isn't known (it ran before the task came): Continue finds it later.
+      t.session = "";
       t.started = Date.now();
     }
   }, create);
   if (!ok) return "failed";
   if (!now) return "queued";
   try {
-    if ((await hc(["send", a.address, startMessage(shownPath(file), queue)])).code === 0) return "sent";
+    if ((await hc(["send", a.address, (cont ? continueMessage : startMessage)(shownPath(file), queue)])).code === 0) return "sent";
   } catch {}
   return "unsent";
 }
@@ -666,14 +845,17 @@ async function queueBehind(list, address) {
 const QUEUE_RULE = "Each next task starts when the one before is marked finished (goes to Review). The board must be open somewhere.";
 
 // The toast after a hand-over.
-function handedNotice(outcome, a, file, queue = false) {
+function handedNotice(outcome, a, file, queue = false, cont = false) {
   const who = `${agentLabel(a)} (${a.address})`;
   if (outcome === "sent") return { title: `Sent to ${who}`, body: "It works on it in the same session.", level: "success", timeout: 3500 };
   if (outcome === "queued") {
     return { title: `Queued for ${who}`, body: "The board sends it when the agent is free and its task in progress is marked finished (the board must be open somewhere).", level: "info", timeout: 5000 };
   }
+  if (outcome === "quit") {
+    return { title: `${who} has quit`, body: "Its shell is still open, but the agent isn't running, so it didn't get the task. Start it with a new session.", level: "warning", timeout: 8000 };
+  }
   if (outcome === "unsent") {
-    return { title: `${who} didn't get the task`, body: `Paste this to it: ${startMessage(shownPath(file), queue)}`, level: "warning", timeout: 20000 };
+    return { title: `${who} didn't get the task`, body: `Paste this to it: ${(cont ? continueMessage : startMessage)(shownPath(file), queue)}`, level: "warning", timeout: 20000 };
   }
   return { title: "Couldn't save the task", body: shownPath(file), level: "warning", timeout: 5000 };
 }
@@ -681,7 +863,7 @@ function handedNotice(outcome, a, file, queue = false) {
 // The toast after a run (several tasks for one agent) was handed over: `queued` of `more` went
 // into the queue behind the first.
 function runNotice(outcome, a, file, queued, more) {
-  if (outcome === "failed" || outcome === "unsent") return handedNotice(outcome, a, file, true);
+  if (outcome === "failed" || outcome === "unsent" || outcome === "quit") return handedNotice(outcome, a, file, true);
   const who = `${agentLabel(a)} (${a.address})`;
   const missed = queued < more ? ` ${more - queued} changed meanwhile and stayed out.` : "";
   if (outcome === "sent") {
@@ -739,7 +921,7 @@ function agentChoices(spaceId, project, registry) {
   const any = !oneLine(project);
   const group = (a) => (spaceId && a.space === spaceId ? 0 : 1);
   const rank = (a) => (isFree(a) ? 0 : a.status === "working" ? 1 : 2);
-  return agents().filter((a) => a.pane && (any || inProject(a, project, registry, cwds)))
+  return liveAgents().filter((a) => a.pane && (any || inProject(a, project, registry, cwds)))
     .sort((x, y) => group(x) - group(y) || rank(x) - rank(y));
 }
 
@@ -761,7 +943,9 @@ const HELD = "board.held";
 // "you" (blocked: waits for the person), "review" (in Review: the person checks the result),
 // "check" (its turn ended while the task is in
 // progress), "working", "gone" (the agent quit or its terminal closed).
-const STATE_TEXT = { you: "needs you", review: "finished · review it", check: "stopped · check it", working: "working", gone: "agent closed" };
+const STATE_TEXT = { you: "needs you", review: "finished · review it", check: "stopped · check it", working: "working", gone: "agent closed", lost: "agent closed" };
+// shared: { "<terminal address>": true }: queues whose agent is gone, already told (once, by one board copy).
+const LOST_QUEUES = "board.lost-queues";
 
 // What a blocked agent asks: the lowest line on its screen that ends in a question
 // (the rule herdr-layouts' Board uses).
@@ -783,6 +967,10 @@ function dur(ms) {
 
 // Review's color (the theme's magenta): apart from Done's and the agents' colors.
 const reviewColor = (t) => t.ansi5 ?? t.accent;
+// In progress, nobody works on it (its agent is gone): red.
+const lostColor = (t) => t.ansi1 ?? t.blocked;
+// Needs the person: an agent waits for an answer, or a task lost its agent.
+const needsYou = (kind) => kind === "you" || kind === "lost";
 
 // A project's own color, the same everywhere, from the theme's terminal colors.
 const PROJECT_COLORS = ["ansi4", "ansi2", "ansi5", "ansi6", "ansi3", "ansi1", "ansi12", "ansi10", "ansi13", "ansi14", "ansi11", "ansi9"];
@@ -1081,8 +1269,10 @@ export default class Board extends View {
   agentStates() {
     const tabs = new Map();
     for (const s of spaces()) for (const tab of s.tabs) tabs.set(tab.id, tab);
-    const live = new Map(agents().map((a) => [a.address, a]));
-    const alive = new Set(terminals().map((x) => x.address));
+    // An agent that quit back to its shell counts as "exited", like one whose program ended.
+    const all = terminals();
+    const live = new Map(liveAgents(quitAddresses(all)).map((a) => [a.address, a]));
+    const alive = new Set(all.map((x) => x.address));
     const out = new Map();
     // Which tasks each agent has in progress: one in Review while its agent works on another isn't "working".
     const doingBy = new Map();
@@ -1094,7 +1284,13 @@ export default class Board extends View {
       const a = live.get(task.agent);
       const pane = paneOf.get(task.agent) ?? null;
       if (!a) {
-        out.set(task.id, { address: task.agent, kind: "gone", status: alive.has(task.agent) ? "exited" : "gone", since: null, program: null, pane });
+        const status = alive.has(task.agent) ? "exited" : "gone";
+        // Just started: its shell runs, the agent hasn't said anything yet.
+        if (status === "exited" && task.started && Date.now() - task.started < 90000) {
+          out.set(task.id, { address: task.agent, kind: "working", status: "starting", since: task.started, program: null, pane, pending: true });
+          continue;
+        }
+        out.set(task.id, { address: task.agent, kind: "gone", status, since: null, program: null, pane });
         continue;
       }
       const tab = tabs.get(a.tab);
@@ -1121,6 +1317,8 @@ export default class Board extends View {
       return s?.kind === "you" ? "you" : s?.kind === "working" ? "working" : "review";
     }
     if (!s) return null;
+    // In progress, but its agent is gone (closed, or quit back to its shell): nobody works on it.
+    if (task.column === "doing" && s.kind === "gone") return "lost";
     // An agent that ended its turn on a task nobody started isn't a result to check.
     if (s.kind === "check" && task.column !== "doing") return null;
     return s.kind;
@@ -1179,6 +1377,7 @@ export default class Board extends View {
     // Queued tasks go to their agents when they're free: also while the window is hidden.
     this.dispatchQueue(cx);
     this.warnHeld(states);
+    this.warnLostQueues();
     if (window() && window().visible === false) return;
     const blocked = [...new Set(this.tasks.filter((t) => this.kindOf(t, states) === "you").map((t) => states.get(t.id).address))].sort();
     const sig = blocked.join(" ");
@@ -1235,7 +1434,7 @@ export default class Board extends View {
     if (this.dispatching || this.busy || checking()) return;
     const queued = this.tasks.filter((t) => t.column === "todo" && t.queued);
     if (!queued.length) return this.freeSince.clear();
-    const live = new Map(agents().map((a) => [a.address, a]));
+    const live = new Map(liveAgents().map((a) => [a.address, a]));
     const now = Date.now();
     let pick = null;
     for (const address of new Set(queued.map((t) => t.queued))) {
@@ -1257,18 +1456,21 @@ export default class Board extends View {
         if (this.tasks.some((t) => t.column === "doing" && t.agent === pick.address)) return;
         const next = this.tasks.filter((t) => t.column === "todo" && t.queued === pick.address)
           .sort((a, b) => (a.queuedAt || a.created) - (b.queuedAt || b.created))[0];
-        if (!next) return;
+        // It may have quit while the files were read.
+        if (!next || quitAddresses().has(pick.address)) return;
         const file = this.path(next.id);
         const claimed = await writeTask(file, next.id, (t) => {
           if (t.column !== "todo" || t.queued !== pick.address) return false;
           t.column = "doing";
-          t.agent = pick.address;
+          setAgent(t, pick.address);
           t.queued = "";
+          t.session = "";
           t.started = Date.now();
         });
         if (!claimed) return;
         let sent = false;
-        try { sent = (await hc(["send", pick.address, startMessage(shownPath(file), true)])).code === 0; } catch {}
+        const message = (workedOn(next) ? continueMessage : startMessage)(shownPath(file), true);
+        try { sent = (await hc(["send", pick.address, message])).code === 0; } catch {}
         if (sent) {
           notify({ title: `Sent to ${agentLabel(pick)} (${pick.address})`, body: next.title, level: "info", timeout: 4000 });
         } else {
@@ -1279,7 +1481,7 @@ export default class Board extends View {
             t.queued = pick.address;
             t.queuedAt = next.queuedAt || Date.now();
           });
-          notify(handedNotice("unsent", pick, file, true));
+          notify(handedNotice("unsent", pick, file, true, workedOn(next)));
         }
       } catch {} finally {
         this.dispatching = false;
@@ -1349,8 +1551,8 @@ export default class Board extends View {
 
   // Opens the "New task for this agent" popup: a small task for the same session.
   openQuickTask(task, address) {
-    const a = agents().find((x) => x.address === address);
-    if (!a) return notify({ title: "That agent is gone", body: `Its terminal (${address}) is closed.`, level: "warning", timeout: 4000 });
+    const a = liveAgents().find((x) => x.address === address);
+    if (!a) return notify({ title: "That agent is gone", body: goneBody(address), level: "warning", timeout: 5000 });
     openOverlay({
       mod: "board",
       kind: "popup",
@@ -1481,7 +1683,7 @@ export default class Board extends View {
     this.focusMode = on;
     if (on) {
       const states = this.agentStates();
-      const waiting = this.ordered(states).filter((t) => this.kindOf(t, states) === "you");
+      const waiting = this.ordered(states).filter((t) => needsYou(this.kindOf(t, states)));
       if (!waiting.some((t) => t.id === this.sel)) this.sel = waiting[0]?.id ?? this.sel;
     }
     this.handle.focus();
@@ -1497,10 +1699,10 @@ export default class Board extends View {
   // To do: the newest task on top (the person wants new tasks at the top of the list);
   // other columns keep the oldest first.
   sorted(list, states) {
-    const rank = { you: 0, check: 1, review: 1, working: 2 };
+    const rank = { you: 0, lost: 1, check: 2, review: 2, working: 3 };
     return list.slice().sort((a, b) => {
-      const ka = rank[this.kindOf(a, states)] ?? 3;
-      const kb = rank[this.kindOf(b, states)] ?? 3;
+      const ka = rank[this.kindOf(a, states)] ?? 4;
+      const kb = rank[this.kindOf(b, states)] ?? 4;
       if (ka !== kb) return ka - kb;
       // Waiting the longest first.
       if (ka === 0) return (states.get(a.id)?.since ?? 0) - (states.get(b.id)?.since ?? 0);
@@ -1519,7 +1721,7 @@ export default class Board extends View {
   moveSel(by, cx) {
     const states = this.agentStates();
     let list = this.ordered(states);
-    if (this.focusMode) list = list.filter((t) => this.kindOf(t, states) === "you");
+    if (this.focusMode) list = list.filter((t) => needsYou(this.kindOf(t, states)));
     if (!list.length) return;
     const i = list.findIndex((t) => t.id === this.sel);
     this.sel = list[i < 0 ? 0 : Math.max(0, Math.min(list.length - 1, i + by))].id;
@@ -1733,8 +1935,13 @@ export default class Board extends View {
   setColumn(task, column, cx) {
     if (!COLUMN_IDS.includes(column) || task.column === column) return;
     task.column = column; // одразу на екрані; файл слідом
+    // Back in To do: nobody works on it now, its agent becomes history (past_agents).
+    if (column === "todo") releaseAgent(task);
     cx.notify();
-    this.act(cx, () => this.update(task.id, (t) => { t.column = column; }));
+    this.act(cx, () => this.update(task.id, (t) => {
+      t.column = column;
+      if (column === "todo") releaseAgent(t);
+    }));
   }
 
   setPriority(task, priority, cx) {
@@ -1811,7 +2018,7 @@ export default class Board extends View {
   // knows where the project lives: `target`, else null) or an agent already running (the same
   // session); for a new session, its model and effort. `more`: the tasks that follow `task` in a
   // run; the chosen agent gets them one by one.
-  openStartMenu(task, target, more = []) {
+  openStartMenu(task, target, more = [], cont = workedOn(task)) {
     const space = target?.space ?? null;
     const machine = space?.machine ?? null;
     openOverlay({
@@ -1835,6 +2042,12 @@ export default class Board extends View {
           // The board's saved projects: the window tells which running agents work on this one.
           registry: this.registry,
           more: more.map((x) => ({ id: x.id, title: x.title, file: this.path(x.id) })),
+          // Someone worked on it before: the new agent continues (and its own conversation may be resumed).
+          cont: Boolean(cont),
+          previous: task.agent || task.pastAgents?.[task.pastAgents.length - 1] || null,
+          session: task.session ?? "",
+          created: task.created ?? 0,
+          started: task.started ?? 0,
         },
       },
     });
@@ -1867,13 +2080,25 @@ export default class Board extends View {
     this.modelScroll = ScrollHandle.new();
     this.reveal = true; // bring the chosen model into view once its list shows
     this.takeKeyboard();
+    // Continue: its earlier conversation, if it's still there (undefined while looking).
+    this.conv = m.cont ? undefined : null;
     if (checking()) return;
     cx.spawn(async (cx) => {
       this.holding = await holdingAgents(m.id);
       cx.notify();
       const who = this.currentWho();
-      if (who?.kind === "new") await this.loadLists(who.key, cx);
+      if (who && who.kind !== "running") await this.loadLists(who.key, cx);
     });
+    if (m.cont) {
+      cx.spawn(async (cx) => {
+        let conv = null;
+        try { conv = await findConversation({ id: m.id, session: m.session, created: m.created, started: m.started }); } catch {}
+        this.conv = conv;
+        cx.notify();
+        const who = this.currentWho();
+        if (who && who.kind !== "running") await this.loadLists(who.key, cx);
+      });
+    }
     if (!m.canStart) return; // no new session offered: nothing to check
     cx.spawn(async (cx) => {
       try {
@@ -1882,7 +2107,7 @@ export default class Board extends View {
       } catch { this.failed = true; }
       cx.notify();
       const who = this.currentWho();
-      if (who?.kind === "new") await this.loadLists(who.key, cx);
+      if (who && who.kind !== "running") await this.loadLists(who.key, cx);
     });
   }
 
@@ -1897,10 +2122,10 @@ export default class Board extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       const file = await taskFile(m.id, m.file);
-      const outcome = await handOver(file, m.id, a, null, more.length > 0);
+      const outcome = await handOver(file, m.id, a, null, more.length > 0, Boolean(m.cont));
       // A run: the rest wait behind the first, in the order they were picked.
-      const queued = more.length && outcome !== "failed" ? await queueBehind(more, a.address) : 0;
-      notify(more.length ? runNotice(outcome, a, file, queued, more.length) : handedNotice(outcome, a, file));
+      const queued = more.length && outcome !== "failed" && outcome !== "quit" ? await queueBehind(more, a.address) : 0;
+      notify(more.length ? runNotice(outcome, a, file, queued, more.length) : handedNotice(outcome, a, file, false, Boolean(m.cont)));
       closeOverlay(overlay);
     });
   }
@@ -1918,10 +2143,10 @@ export default class Board extends View {
   submitQuickTask(cx) {
     const text = oneLine(this.quickInput.value());
     const { address, project } = props().quickTask;
-    const a = agents().find((x) => x.address === address);
+    const a = liveAgents().find((x) => x.address === address);
     if (!text || this.starting) return;
     if (!a) {
-      notify({ title: "That agent is gone", body: `Its terminal (${address}) is closed.`, level: "warning", timeout: 4000 });
+      notify({ title: "That agent is gone", body: goneBody(address), level: "warning", timeout: 5000 });
       return closeOverlay(props().overlay);
     }
     const overlay = props().overlay;
@@ -1945,7 +2170,7 @@ export default class Board extends View {
 
   quickTaskView(t) {
     const { address } = props().quickTask;
-    const a = agents().find((x) => x.address === address);
+    const a = liveAgents().find((x) => x.address === address);
     const hint = !a ? "That agent is gone." : isFree(a)
       ? "It's free: it gets the task right away, in its session."
       : a.status === "blocked" ? "It waits for you now: the task is queued and goes to it after that turn."
@@ -2111,12 +2336,22 @@ export default class Board extends View {
 
   // Who gets the task: what the person clicked; else a new session with the agent used last time
   // (the first installed one); else the first running agent.
+  // Its earlier conversation, when it can be resumed here (found, its agent installed, a place to open it).
+  resumable() {
+    const conv = this.conv;
+    if (!conv || !props().startMenu.canStart) return null;
+    return this.installedAgents().some((a) => a.key === conv.agent) ? conv : null;
+  }
+
   currentWho() {
     const installed = props().startMenu.canStart ? this.installedAgents() : [];
     const running = this.runningAgents();
     const w = this.who;
+    const conv = this.resumable();
     if (w?.kind === "new" && installed.some((a) => a.key === w.key)) return w;
     if (w?.kind === "running" && running.some((a) => a.address === w.address)) return w;
+    // Continue: its own conversation first, when it's still there.
+    if (conv && (!w || w.kind === "resume")) return { kind: "resume", key: conv.agent };
     const usual = installed.find((a) => a.key === this.lastAgent) ?? installed[0];
     if (usual) return { kind: "new", key: usual.key };
     return running[0] ? { kind: "running", address: running[0].address } : null;
@@ -2158,7 +2393,7 @@ export default class Board extends View {
     this.reveal = true;
     this.takeKeyboard();
     cx.notify();
-    if (who.kind === "new") cx.spawn(async (cx) => this.loadLists(who.key, cx));
+    if (who.kind !== "running") cx.spawn(async (cx) => this.loadLists(who.key, cx));
   }
 
   // The models that have every search word.
@@ -2200,7 +2435,7 @@ export default class Board extends View {
     }
     const efforts = effortsFor(key, model, models, this.usual[key]?.model ?? null);
     const effort = wanted && efforts.includes(wanted) ? wanted : null;
-    return { who, agent, models, model, efforts, effort };
+    return { who, agent, models, model, efforts, effort, resume: who.kind === "resume" ? this.resumable() : null };
   }
 
   // A model or an effort clicked. Kept as it shows now, so a level another model took doesn't come back later.
@@ -2239,15 +2474,16 @@ export default class Board extends View {
     const key = c.agent.key;
     if (MODEL_AGENTS.has(key)) this.picks[key] = { model: c.model?.id ?? null, effort: c.effort ?? null };
     setShared(LAST_START, { agent: key, picks: this.picks });
-    this.startWith(c.agent, c.model, c.effort, cx);
+    this.startWith(c.agent, c.model, c.effort, cx, c.resume);
   }
 
   // Opens a new tab in the project's space with the chosen agent (and model), hands it the
   // task, and moves the task to In progress. `model`: an entry of the agent's list, `effort`: a
   // level's name; null for either: as the agent is set up.
-  startWith(agent, model, effort, cx) {
+  // `resume`: its earlier conversation (findConversation): reopened instead of a new one.
+  startWith(agent, model, effort, cx, resume = null) {
     if (this.starting) return;
-    this.starting = `Starting ${choiceText(agent.name, model, effort)}…`;
+    this.starting = `${resume ? "Resuming" : "Starting"} ${choiceText(agent.name, model, effort)}…`;
     cx.notify();
     const m = props().startMenu;
     const overlay = props().overlay;
@@ -2264,8 +2500,10 @@ export default class Board extends View {
         const text = await readTextFile(file);
         if (text == null) break;
         const task = parseTask(m.id, text);
-        if (task.column === "doing") break;
+        if (task.column === "doing" && !m.cont) break;
         task.column = "doing";
+        // From now: a gone agent named in it isn't "lost" while the new one starts.
+        task.started = Date.now();
         try {
           await writeTextFile(file, serializeTask(task), text);
           break;
@@ -2274,14 +2512,19 @@ export default class Board extends View {
       const tab = m.title.length > 30 ? `${m.title.slice(0, 30)}…` : m.title;
       // A run: the tasks after this one go into the new session's queue.
       const more = m.more ?? [];
-      const message = startMessage(shownPath(file), more.length > 0);
+      const message = (resume ? resumeMessage : m.cont ? continueMessage : startMessage)(shownPath(file), more.length > 0);
       const direct = TASK_AS_ARGUMENT.has(agent.key);
       const extra = direct ? { task: message } : {};
       const before = new Set(panes().map((p) => p.terminal).filter(Boolean));
-      const argv = argvFor(agent, model, effort);
+      // Claude Code gets its conversation id from the board, so Continue can resume it later.
+      const sid = !resume && agent.key === "claude" ? newUuid() : null;
+      const argv = resume ? resumeArgv(agent, model, effort, resume.session)
+        : [...argvFor(agent, model, effort), ...(sid ? ["--session-id", sid] : [])];
+      // A conversation resumes in the folder it started in (Claude Code keeps it per folder).
+      const folder = (resume?.cwd || m.folder) ?? null;
       // A project not open in Herdr yet: a new space in its folder, named like the project.
-      if (m.create) run("space.new", { name: m.spaceName, folder: m.folder, tab, argv, ...extra, machine: "" });
-      else run("tab.new", { space: m.space, ...(m.folder ? { folder: m.folder } : {}), name: tab, argv, ...extra });
+      if (m.create) run("space.new", { name: m.spaceName, folder, tab, argv, ...extra, machine: "" });
+      else run("tab.new", { space: m.space, ...(folder ? { folder } : {}), name: tab, argv, ...extra });
       const terminal = await waitUntil(cx, () => panes().find((p) => p.terminal && !before.has(p.terminal))?.terminal, 10000);
       // The task remembers its agent: the board shows how it's doing and goes to it.
       if (terminal) {
@@ -2289,7 +2532,9 @@ export default class Board extends View {
           const text = await readTextFile(file);
           if (text == null) break;
           const task = parseTask(m.id, text);
-          task.agent = terminal;
+          setAgent(task, terminal);
+          task.session = resume ? `${resume.agent}:${resume.session}` : sid ? `claude:${sid}` : "";
+          task.started = Date.now();
           try {
             await writeTextFile(file, serializeTask(task), text);
             break;
@@ -2397,9 +2642,28 @@ export default class Board extends View {
             .child([a.program?.name, a.address, a.space_name, task ? `on “${task}”` : null].filter(Boolean).join(" · "))))
         .when(on, (el) => el.child(check()));
     });
+    // Continue: its earlier conversation, resumed (Claude Code, Codex), when it's still there.
+    const conv = this.conv;
+    const convAgent = conv ? (this.choices ?? []).find((a) => a.key === conv.agent) : null;
+    const resumable = this.resumable();
+    const resumeOn = who?.kind === "resume";
+    const resumeRows = !m.cont ? [] : conv === undefined ? [note("Looking for its earlier conversation…")]
+      : !conv ? [note("Its earlier conversation wasn't found (deleted, or kept by an agent the board can't read). A new session reads the task file and its Progress.")]
+        : !resumable ? [note(!m.canStart ? `It was found, but "${m.project || "the task"}" needs a folder (+ Project) to open it.`
+          : `It was found in ${convAgent?.name ?? conv.agent}, which isn't installed here.`)]
+          : [row("resume", resumeOn, 42, (cx) => this.setWho({ kind: "resume", key: conv.agent }, cx))
+            .tooltip(`${conv.cwd ?? ""} · ${conv.session}`)
+            .child(convAgent ? agentIcon(convAgent, 14, t.foreground) : div())
+            .child(v_flex().flex_1().min_w(0)
+              .child(div().w_full().truncate().child(`${convAgent?.name ?? conv.agent} · the same conversation`))
+              .child(div().w_full().truncate().text_size(11).text_color(t.dim)
+                .child([conv.handed ? `task given ${dur(Date.now() - conv.handed)} ago` : null, conv.at ? `last active ${dur(Date.now() - conv.at)} ago` : null,
+                  conv.session.slice(0, 8)].filter(Boolean).join(" · "))))
+            .when(resumeOn, (el) => el.child(check()))];
     const whoColumn = v_flex().w(280).flex_none().min_h(0)
       .child(title("Who does it"))
       .child(v_flex().id("who-list").flex_1().min_h(0).w_full().px(5).pb(5).overflow_y_scrollbar()
+        .when(Boolean(m.cont), (el) => el.child(heading("Its earlier conversation · resume it")).children(resumeRows))
         .when(Boolean(m.canStart), (el) => el
           .child(heading(m.create ? `New session · a new space for ${m.spaceName}` : `New session · a new tab in ${m.spaceName}`))
           .children(newRows)
@@ -2504,6 +2768,10 @@ export default class Board extends View {
       const now = isFree(a) && !this.holding?.has(a.address);
       summary = `${agentLabel(a, names)} (${a.address}) · the same session · ${now ? "gets it now" : "it goes into its queue"}`;
       label = now ? "Send" : "Queue";
+    } else if (c?.resume) {
+      summary = [`Resume its conversation in ${m.create ? "a new space" : m.spaceName}`, c.agent.name,
+        ...(choosable ? [c.model ? c.model.name : "its model", c.effort ? `${effortName(c.effort)} effort` : "its effort"] : [])].join(" · ");
+      label = "Resume";
     } else if (c) {
       summary = [m.create ? `New space for ${m.spaceName}` : `New tab in ${m.spaceName}`, c.agent.name,
         ...(choosable ? [c.model ? c.model.name : "default model", c.effort ? `${effortName(c.effort)} effort` : "default effort"] : [])]
@@ -2526,9 +2794,13 @@ export default class Board extends View {
     const header = v_flex().w_full().flex_none().px(14).pt(12).pb(10).gap(3)
       .child(h_flex().w_full().gap(8).items_center()
         .child(svg("mods/board/play.svg").size(13).flex_none().text_color(t.accent))
-        .child(div().flex_none().text_size(14).font_semibold().child(more.length ? `Run ${more.length + 1} tasks` : "Start task"))
+        .child(div().flex_none().text_size(14).font_semibold()
+          .child(m.cont ? (more.length ? `Continue task (+${more.length} queued)` : "Continue task") : more.length ? `Run ${more.length + 1} tasks` : "Start task"))
         .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.muted).child(m.title))
         .child(div().flex_none().text_size(11).text_color(t.dim).child("Esc")))
+      // Continue: someone worked on it before; whoever goes on reads its Progress.
+      .when(Boolean(m.cont), (el) => el.child(div().w_full().whitespace_normal().text_size(11.5).text_color(t.dim)
+        .child(`${m.previous ? `${m.previous} worked on it before. ` : ""}Whoever you pick is told to read the task file and its Progress first, then go on.`)))
       // A run: what the chosen agent gets.
       .when(more.length > 0, (el) => el.child(div().w_full().whitespace_normal().text_size(11.5).text_color(t.accent)
         .child("One agent does them one by one, starting with this one. Each next task starts when the one before is marked finished.")));
@@ -2573,16 +2845,21 @@ export default class Board extends View {
       .filter(Boolean).join(", or ") + (last ? `. Opens on the last choice: ${last}` : "");
     const on = Boolean(target) || running;
     // Saved first: a project just typed into the opened task decides the list and the place.
-    const start = (cx) => { if (this.open === task.id) this.saveDetail(cx); this.openStartMenu(task, this.startTarget(task)); };
+    const start = (cx) => {
+      if (this.open === task.id) this.saveDetail(cx);
+      if (this.kindOf(task, this.agentStates()) === "lost") this.openContinue(task);
+      else this.openStartMenu(task, this.startTarget(task));
+    };
+    const word = workedOn(task) ? "Continue with…" : "Start with…";
     const open = (_e, cx) => { cx.stop_propagation(); start(cx); };
-    if (compact) return on ? this.iconButton(id, "play", t, t.foreground, start, `Start with… ${tip}`) : null;
+    if (compact) return on ? this.iconButton(id, "play", t, t.foreground, start, `${word} ${tip}`) : null;
     return h_flex().id(id).h(26).px(10).gap(6).flex_none().items_center().rounded(6).text_size(12).font_medium()
       .when(on, (el) => el.bg(t.solid).text_color(t.solid_foreground).cursor_pointer()
         .hover((s) => s.opacity(0.88))
         .tooltip(tip.charAt(0).toUpperCase() + tip.slice(1))
         .on_click(open))
       .when(!on, (el) => el.bg(t.raised).text_color(t.dim).tooltip(why))
-      .child("Start with…")
+      .child(word)
       .child(svg("mods/workspace-chrome/chevron-down.svg").size(12));
   }
 
@@ -2817,7 +3094,7 @@ export default class Board extends View {
     else if (k === "p" && task && task.column !== "done") this.setPriority(task, PRIORITY_CYCLE[priorityOf(task)], cx);
     else if (k === "escape" && this.pickedTasks().length) { this.picked = []; cx.notify(); }
     else if (k === "enter" && task) {
-      if (task.agent && task.column !== "done") this.goToAgent(task, cx);
+      if (task.agent && task.column !== "done" && this.kindOf(task, this.agentStates()) !== "lost") this.goToAgent(task, cx);
       else this.openDetail(task, cx);
     } else if (k === "o" && task) this.openDetail(task, cx);
     else return;
@@ -2877,7 +3154,7 @@ export default class Board extends View {
   // a yellow dot where an agent waits for the person.
   filterRow(t, states) {
     const openIn = (p) => this.tasks.filter((x) => x.column !== "done" && (p == null || x.project === p)).length;
-    const waitsIn = (p) => this.tasks.some((x) => (p == null || x.project === p) && this.kindOf(x, states) === "you");
+    const waitsIn = (p) => this.tasks.some((x) => (p == null || x.project === p) && needsYou(this.kindOf(x, states)));
     const showNone = this.filter === "" || this.tasks.some((x) => !x.project);
     return h_flex().w_full().gap(6).flex_wrap().items_center().flex_none()
       .child(div().text_size(12).text_color(t.dim).child("Project:"))
@@ -2939,15 +3216,86 @@ export default class Board extends View {
 
   // A card state's color: waits for you, to review, works; null for the rest.
   kindColor(kind, t) {
-    return kind === "you" ? t.blocked : kind === "review" || kind === "check" ? reviewColor(t) : kind === "working" ? t.working : null;
+    return kind === "you" ? t.blocked : kind === "lost" ? lostColor(t) : kind === "review" || kind === "check" ? reviewColor(t) : kind === "working" ? t.working : null;
+  }
+
+  // In progress with its agent gone: what happened, and the two ways on.
+  lostBox(task, state, t, idp) {
+    const c = lostColor(t);
+    const why = state.status === "exited"
+      ? `The agent in ${state.address} has quit (its shell is still open).`
+      : `Its terminal (${state.address}) was closed.`;
+    return v_flex().w_full().gap(6).px(8).py(6).rounded(6).bg(c + "1a")
+      .child(div().text_size(10).font_semibold().text_color(c).child("NOBODY WORKS ON IT"))
+      .child(div().w_full().whitespace_normal().text_size(12).text_color(t.foreground)
+        .child(`${why} The task file and its Progress are kept: continue with an agent, or put it back in To do.`))
+      .child(h_flex().w_full().gap(6).items_center().flex_wrap()
+        .child(this.continueButton(task, t, `${idp}-cont`))
+        .child(this.pillButton(`${idp}-todo`, "chevron-left", "Back to To do", t, (cx) => this.setColumn(task, "todo", cx))));
+  }
+
+  continueButton(task, t, id) {
+    return h_flex().id(id).h(26).px(9).gap(5).flex_none().items_center().rounded(6)
+      .bg(lostColor(t)).text_color(t.background).text_size(12).font_medium().cursor_pointer()
+      .hover((s) => s.opacity(0.88))
+      .tooltip("A new agent (or its earlier conversation, if it's still there) goes on from the task file and its Progress")
+      .on_click((_e, cx) => { cx.stop_propagation(); this.sel = task.id; this.openContinue(task); })
+      .child(svg("mods/board/play.svg").size(12))
+      .child("Continue with…");
+  }
+
+  // "Continue with…": the start window in continue mode; tasks queued for the gone agent go along.
+  openContinue(task) {
+    const more = task.agent ? this.queueOf(task.agent) : [];
+    this.openStartMenu(task, this.startTarget(task), more, true);
+  }
+
+  // Takes every task out of an agent's queue (its agent is gone).
+  unqueueAll(address, cx) {
+    const line = this.queueOf(address);
+    for (const x of line) x.queued = "";
+    cx.notify();
+    this.act(cx, async () => {
+      for (const x of line) await this.update(x.id, (t) => { if (t.queued === address) t.queued = ""; });
+    });
+  }
+
+  // A queue whose agent is gone never moves on: said once per agent (one board copy says it).
+  warnLostQueues() {
+    if (checking()) return;
+    const queued = new Map();
+    for (const x of this.tasks) if (x.column === "todo" && x.queued) queued.set(x.queued, (queued.get(x.queued) ?? 0) + 1);
+    const said = shared(LOST_QUEUES) ?? {};
+    const live = new Set(liveAgents().map((a) => a.address));
+    const all = terminals();
+    const quit = quitAddresses(all);
+    const now = Date.now();
+    const next = {};
+    for (const [address, n] of queued) {
+      if (live.has(address)) continue;
+      // A session started a moment ago hasn't said it's an agent yet.
+      const term = all.find((x) => x.address === address);
+      if (term && now - (Number(term.created_ms) || 0) < 120000) continue;
+      next[address] = true;
+      if (said[address]) continue;
+      notify({
+        title: `Queue stopped: ${address} ${quit.has(address) ? "has quit" : "was closed"}`,
+        body: `${n} task${n === 1 ? "" : "s"} wait${n === 1 ? "s" : ""} for an agent that is gone. On the board: ▷ on the first gives them to another agent, × takes them out of the queue.`,
+        level: "warning",
+        timeout: 12000,
+      });
+    }
+    const keys = (o) => Object.keys(o).sort().join(" ");
+    if (keys(next) !== keys(said)) setShared(LOST_QUEUES, next);
   }
 
   // The agent's line on a card or in an opened task: icon, what it's doing, for how long.
   // `shown`: the card's state (a task in Review shows "review it" whatever its agent's own word).
   agentLine(state, t, shown = null) {
     const kind = state.kind === "gone" ? "gone" : shown ?? state.kind;
-    const color = this.kindColor(kind, t) ?? t.dim;
-    const word = kind === "gone" ? (state.status === "exited" ? "agent exited" : STATE_TEXT.gone) : STATE_TEXT[kind];
+    const color = this.kindColor(shown === "lost" ? "lost" : kind, t) ?? t.dim;
+    const word = kind === "gone" ? (state.status === "exited" ? "agent exited" : STATE_TEXT.gone)
+      : state.status === "starting" ? "starting" : STATE_TEXT[kind];
     const time = state.since && kind !== "gone" ? dur(Date.now() - state.since) : null;
     return h_flex().w_full().gap(6).items_center().text_size(11.5)
       .child(state.program?.icon ? agentIcon(state.program, 13, t.muted) : svg("mods/board/terminal.svg").size(13).flex_none().text_color(t.dim))
@@ -2984,12 +3332,13 @@ export default class Board extends View {
 
   // "queued for Claude Code · #2 in line · after its turn" on a To do task, with × to take it out.
   queueLine(task, t, id) {
-    const a = agents().find((x) => x.address === task.queued);
+    const quit = quitAddresses();
+    const a = liveAgents(quit).find((x) => x.address === task.queued);
     const line = this.queueOf(task.queued);
     const at = line.findIndex((x) => x.id === task.id);
     // The queue moves on a clear signal only: the task before it left In progress.
     const holding = this.tasks.find((x) => x.column === "doing" && x.agent === task.queued);
-    const when = !a ? "agent closed: take it out, start it again"
+    const when = !a ? `agent ${quit.has(task.queued) ? "quit" : "closed"}: take it out, start it again`
       : at > 0 ? `after Queue ${at}`
         : holding ? "after its task in progress is marked finished (goes to Review)"
           : a.status === "blocked" ? "after it gets your answer"
@@ -3001,7 +3350,13 @@ export default class Board extends View {
         .child([a ? task.queued : null, when].filter(Boolean).join(" · ")))
       .when(at > 0, (el) => el.child(this.iconButton(`${id}-up`, "chevron-up", t, null, (cx) => this.moveQueued(task, -1, cx), "Earlier in the queue")))
       .when(at >= 0 && at < line.length - 1, (el) => el.child(this.iconButton(`${id}-down`, "chevron-down", t, null, (cx) => this.moveQueued(task, 1, cx), "Later in the queue")))
-      .child(this.iconButton(id, "x", t, t.blocked, (cx) => this.unqueue(task, cx), "Take it out of the queue"));
+      // Its agent is gone: the whole queue goes to another agent, in its order (from the first card).
+      .when(!a && at === 0 && line.length > 1, (el) => el.child(this.iconButton(`${id}-give`, "play", t, null,
+        () => this.openStartMenu(line[0], this.startTarget(line[0]), line.slice(1)),
+        `Give ${line.length === 1 ? "it" : `these ${line.length}`} to another agent…`)))
+      .when(!a && at === 0 && line.length > 1, (el) => el.child(this.iconButton(`${id}-all`, "x", t, t.blocked,
+        (cx) => this.unqueueAll(task.queued, cx), `Take all ${line.length} out of the queue`)))
+      .when(Boolean(a) || at !== 0 || line.length === 1, (el) => el.child(this.iconButton(id, "x", t, t.blocked, (cx) => this.unqueue(task, cx), "Take it out of the queue")));
   }
 
   // A task's priority, and the way to change it: a click opens a dropdown (High, Medium, Low, No priority).
@@ -3098,7 +3453,8 @@ export default class Board extends View {
           .child(`The agent stopped without marking this task finished, so ${tasks} behind it wait${behind === 1 ? "s" : ""}. Answer it, or press Review if the task is done.`));
     }
     return div().w_full().whitespace_normal().text_size(11.5).text_color(t.dim)
-      .child(kind === "gone" ? `${tasks} still queued for this agent` : `${tasks} queued behind it · the next starts when this one goes to Review`);
+      .child(kind === "gone" || kind === "lost" ? `${tasks} queued behind it · Continue with… gives them to the same agent`
+        : `${tasks} queued behind it · the next starts when this one goes to Review`);
   }
 
   // The bar under the columns while tasks are ticked: what will run, and the button that runs it.
@@ -3162,7 +3518,7 @@ export default class Board extends View {
     const prio = priorityOf(task);
     const bar = this.kindColor(kind, t) ?? (!done && prio === "high" ? priorityColor(prio, t) : null);
     const picked = this.sel === task.id;
-    const faded = this.focusMode && kind !== "you";
+    const faded = this.focusMode && !needsYou(kind);
     // A run: To do cards can be ticked ("Queue 1", "Queue 2"… in the order ticked); once handed to
     // an agent, the number is the task's place in that agent's queue.
     const pickable = col.id === "todo" && !task.queued;
@@ -3181,8 +3537,9 @@ export default class Board extends View {
           .text_color(done || (prio === "low" && col.id === "todo") ? t.muted : t.foreground).when(done, (el) => el.line_through())
           .child(task.title))
         .when(queueNo > 0, (el) => el.child(this.queueBadge(queueNo, tickAt >= 0, t))))
-      .when(Boolean(state) && !done, (el) => el.child(this.agentLine(state, t, kind === "review" ? "review" : null)))
+      .when(Boolean(state) && !done, (el) => el.child(this.agentLine(state, t, kind === "review" || kind === "lost" ? kind : null)))
       .when(kind === "you", (el) => el.child(this.askBox(state, t)))
+      .when(kind === "lost", (el) => el.child(this.lostBox(task, state, t, `lost-${task.id}`)))
       .when(behind > 0, (el) => el.child(this.holdLine(state ? kind : "gone", behind, t)))
       .when(col.id === "todo" && Boolean(task.queued), (el) => el.child(this.queueLine(task, t, `unq-${task.id}`)))
       .when(Boolean(preview) && kind !== "you" && !result, (el) => el.child(div().w_full().truncate().text_size(12).text_color(t.dim)
@@ -3210,8 +3567,8 @@ export default class Board extends View {
         .when(forward != null, (el) => el.child(forward)));
     // A flex row (not h_flex, which centers) so the colored bar runs the card's full height.
     return div().id(`card-${task.id}`).w_full().flex().flex_row().rounded(8).overflow_hidden()
-      .bg(kind === "you" ? t.blocked + "14" : kind === "review" || kind === "check" ? reviewColor(t) + "14" : t.raised)
-      .border_1().border_color(picked || tickAt >= 0 ? t.accent : kind === "you" ? t.blocked + "66" : t.border).cursor_pointer()
+      .bg(kind === "you" ? t.blocked + "14" : kind === "lost" ? lostColor(t) + "14" : kind === "review" || kind === "check" ? reviewColor(t) + "14" : t.raised)
+      .border_1().border_color(picked || tickAt >= 0 ? t.accent : kind === "you" ? t.blocked + "66" : kind === "lost" ? lostColor(t) + "66" : t.border).cursor_pointer()
       .hover((s) => s.border_color(t.accent))
       .when(faded, (el) => el.opacity(0.25))
       .on_click((_e, cx) => {
@@ -3232,6 +3589,7 @@ export default class Board extends View {
     const clearArmed = this.armed === "clear-done";
     const waiting = items.filter((x) => this.kindOf(x, states) === "you").length;
     const toReview = col.id === "review" ? items.filter((x) => this.kindOf(x, states) === "review").length : 0;
+    const lost = items.filter((x) => this.kindOf(x, states) === "lost").length;
     const header = h_flex().w_full().h(28).gap(8).px(4).items_center().flex_none()
       .child(div().size(8).flex_none().rounded(4).bg(t[col.dot] ?? t.muted))
       .child(div().text_size(13).font_semibold().child(col.title))
@@ -3240,6 +3598,8 @@ export default class Board extends View {
         .text_size(11).font_semibold().flex().items_center().child(`${waiting} need${waiting === 1 ? "s" : ""} you`)))
       .when(toReview > 0, (el) => el.child(div().h(18).px(6).rounded(9).bg(reviewColor(t)).text_color(t.background)
         .text_size(11).font_semibold().flex().items_center().child(`${toReview} to review`)))
+      .when(lost > 0, (el) => el.child(div().h(18).px(6).rounded(9).bg(lostColor(t)).text_color(t.background)
+        .text_size(11).font_semibold().flex().items_center().child(`${lost} without agent`)))
       .child(div().flex_1())
       .when(col.id === "done" && items.length > 0, (el) => el.child(
         h_flex().id("clear-done").h(24).px(8).gap(5).items_center().rounded(6).text_size(12)
@@ -3337,9 +3697,10 @@ export default class Board extends View {
     const state = states.get(task.id) ?? null;
     const kind = this.kindOf(task, states);
     const agentRow = state && v_flex().w_full().gap(6).p(8).flex_none().rounded(8).border_1()
-      .border_color(kind === "you" ? t.blocked + "66" : t.border).bg(kind === "you" ? t.blocked + "14" : t.chrome)
+      .border_color(kind === "you" ? t.blocked + "66" : kind === "lost" ? lostColor(t) + "66" : t.border)
+      .bg(kind === "you" ? t.blocked + "14" : kind === "lost" ? lostColor(t) + "14" : t.chrome)
       .child(h_flex().w_full().gap(8).items_center()
-        .child(div().flex_1().min_w(0).child(this.agentLine(state, t, kind === "review" ? "review" : null)))
+        .child(div().flex_1().min_w(0).child(this.agentLine(state, t, kind === "review" || kind === "lost" ? kind : null)))
         // A small next task for the same agent, in its session.
         .when(state.kind !== "gone", (el) => el.child(this.pillButton("more-open", "plus", "New task for it", t,
           () => this.openQuickTask(task, state.address))))
@@ -3347,17 +3708,22 @@ export default class Board extends View {
           ? this.agentButton(task, state, t, "go-open")
           : this.pillButton("go-open", "terminal", "Go to agent", t, (cx) => this.goToAgent(task, cx)))))
       .when(kind === "you", (el) => el.child(this.askBox(state, t)))
+      .when(kind === "lost", (el) => el.child(this.lostBox(task, state, t, "lost-open")))
       // Tasks queued behind this one: they wait until it's marked finished.
       .when(task.column === "doing" && this.queueOf(task.agent).length > 0,
         (el) => el.child(this.holdLine(kind, this.queueOf(task.agent).length, t)));
     // Waiting in a running agent's queue.
     const queueRow = !state && task.column === "todo" && task.queued && h_flex().w_full().p(8).flex_none().rounded(8)
       .border_1().border_color(t.border).bg(t.chrome).child(this.queueLine(task, t, "unq-open"));
+    // Who worked on it before (past_agents in its file).
+    const history = task.pastAgents?.length > 0 && div().w_full().flex_none().px(2).text_size(11.5).text_color(t.dim)
+      .child(`Worked on it before: ${task.pastAgents.join(", ")}${task.session ? ` · its conversation: ${task.session}` : ""}`);
     return v_flex().id("detail").w_full().flex_1().min_h(0).gap(8)
       .child(top)
       .when(narrow, (el) => el.child(status))
       .child(priority)
       .when(Boolean(agentRow), (el) => el.child(agentRow))
+      .when(Boolean(history), (el) => el.child(history))
       .when(Boolean(queueRow), (el) => el.child(queueRow))
       .child(v_flex().id("detail-scroll").w_full().flex_1().min_h(0).overflow_y_scrollbar().child(fields));
   }
@@ -3380,6 +3746,7 @@ export default class Board extends View {
     const newProject = this.filter != null ? this.filter : this.spaceProject();
     const states = this.agentStates();
     const waiting = this.ordered(states).filter((x) => this.kindOf(x, states) === "you");
+    const lost = this.ordered(states).filter((x) => this.kindOf(x, states) === "lost");
     const checks = this.visible().filter((x) => ["review", "check"].includes(this.kindOf(x, states))).length;
 
     const focusButton = h_flex().id("focus-mode").h(26).px(9).gap(5).flex_none().items_center().rounded(6)
@@ -3406,6 +3773,7 @@ export default class Board extends View {
       .child(div().text_size(16).font_semibold().child("Task board"))
       .child(div().text_size(12).text_color(t.dim).child(this.loaded ? `${open} open` : "loading…"))
       .when(waiting.length > 0, (el) => el.child(div().text_size(12).font_medium().text_color(t.blocked).child(`${waiting.length} need${waiting.length === 1 ? "s" : ""} you`)))
+      .when(lost.length > 0, (el) => el.child(div().text_size(12).font_medium().text_color(lostColor(t)).child(`${lost.length} without agent`)))
       .when(checks > 0, (el) => el.child(div().text_size(12).font_medium().text_color(reviewColor(t)).child(`${checks} to review`)))
       .child(div().flex_1())
       .when(!shown && !narrow, (el) => el.child(div().text_size(11).text_color(t.dim)
@@ -3428,6 +3796,23 @@ export default class Board extends View {
       .child(h_flex().w_full().gap(6).items_center()
         .child(this.agentButton(next, nextState, t, "next-answer") ?? div())
         .child(this.pillButton("next-open", "chevron-right", "Open task", t, (cx) => { this.sel = next.id; this.openDetail(next, cx); })));
+
+    // No agent waits: the next move is a task nobody works on any more.
+    const gone = !next && lost[0];
+    const goneState = gone ? states.get(gone.id) : null;
+    const lostMove = gone && v_flex().w_full().flex_none().gap(6).px(12).py(10).rounded(8)
+      .bg(lostColor(t) + "14").border_1().border_color(lostColor(t) + "66")
+      .child(h_flex().w_full().gap(8).items_center()
+        .child(div().flex_none().text_size(10.5).font_semibold().text_color(lostColor(t)).child("NEXT MOVE"))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim)
+          .child([gone.project, goneState?.status === "exited" ? `its agent quit (${goneState.address})` : `its terminal closed (${goneState?.address})`,
+            lost.length > 1 ? `${lost.length - 1} more like it` : null].filter(Boolean).join(" · "))))
+      .child(div().w_full().whitespace_normal().text_size(14).font_medium().text_color(t.foreground)
+        .child(`${gone.title}: nobody works on it now`))
+      .child(h_flex().w_full().gap(6).items_center()
+        .child(this.continueButton(gone, t, "next-cont"))
+        .child(this.pillButton("next-todo", "chevron-left", "Back to To do", t, (cx) => this.setColumn(gone, "todo", cx)))
+        .child(this.pillButton("next-open-lost", "chevron-right", "Open task", t, (cx) => { this.sel = gone.id; this.openDetail(gone, cx); })));
 
     const addRow = h_flex().w_full().gap(8).items_center().flex_none()
       .child(Input.new(this.newInput).flex_1().h(36).px(10).rounded(8).border_1()
@@ -3461,6 +3846,7 @@ export default class Board extends View {
       .size_full().p(14).gap(12).bg(t.background).text_color(t.foreground)
       .child(header)
       .when(!shown && Boolean(nextMove), (el) => el.child(nextMove))
+      .when(!shown && Boolean(lostMove), (el) => el.child(lostMove))
       .when(!shown && this.reviewMode, (el) => el.child(this.reviewBar(t, inReview)))
       .when(!shown && !this.reviewMode, (el) => el.child(this.filterRow(t, states)))
       .when(!shown && !this.reviewMode && Boolean(this.newProject), (el) => el.child(this.newProjectRow(t)))

@@ -1,7 +1,7 @@
 ---
 title: Проаналізувати що буде, якщо тікет є, а сессія в якій він робився видалена
 project: herdr-app
-column: review
+column: done
 created: 1796250894256
 priority: high
 agent: t59
