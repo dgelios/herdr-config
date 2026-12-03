@@ -49,6 +49,7 @@
     "ctrl-shift-n": { "command": "space.new", "args": { "folder": "F:\\Corsair_sources" } },
     "ctrl-shift-t": "tab.new",
     "ctrl-shift-k": "mod.open:picker",
+    "ctrl-shift-a": "mod.open:board",
     "ctrl-shift-p": "app.palette",
     "ctrl-,": "app.settings",
     "ctrl-shift-o": "pane.split:right",

@@ -19,13 +19,15 @@
 // one agent gets the first, the rest wait in its queue. A queue moves only on a clear signal: the task before
 // left In progress (the agent set "column: review" itself, or the person pressed Review). An agent that just
 // stopped (a question, a pause) keeps its task in progress and the queue waits.
+// "New task" from anywhere (Ctrl+Shift+A, the palette's "Task board: new task": `mod.open board`): the board opened bare as
+// an overlay is a small dialog (title, project = the shown space's by default) that writes one new To do file.
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView, ScrollHandle } from "gpui-base";
 import {
   theme, settings, panes, spaces, run, appHome, readTextFile, writeTextFile, watchFolder, checking, notify,
   openOverlay, closeOverlay, props, knownAgents, shared, setShared, pickFolder, agents, hc, exec, home,
-  terminals, window, nextCommand,
+  terminals, window, nextCommand, focused,
 } from "herdr";
 import * as fs from "fs/promises";
 
@@ -87,7 +89,9 @@ const NOTE = "<!-- Herdr task board. Agent: as soon as you start working on this
   "write steps as \"- [ ]\" / \"- [x]\" checkboxes (the card counts them). When you finish, end the Progress with " +
   "a short \"### Result\" block: 1-3 lines on what was done and a link to the result (a URL, or a file as " +
   "[name](<C:/path/to/file>)); the board's Review card shows that block. " +
-  "Don't change the task's description between this comment and that heading. Keep the header lines as they are. -->";
+  "Don't change the task's description between this comment and that heading. Keep the header lines as they are. " +
+  "Noticed a separate problem that isn't part of this task? Don't lose it: add it as a new task file in this folder " +
+  "(header: title, project, column: todo, created; a new id at the end of its file name) and mention it in your Progress. -->";
 const NOTE_RE = /^\s*<!--\s*Herdr task board[\s\S]*?-->[ \t]*(?:\r?\n)?/;
 // The line that starts the Progress section. The first progress heading in the body counts,
 // in English or Ukrainian, with or without more words after it ("## Прогрес (Claude Code, …)").
@@ -694,6 +698,29 @@ const insideFolder = (path, folder) => {
   return Boolean(p && f) && (p === f || p.startsWith(`${f}/`));
 };
 
+// The project a new task gets by default: the shown space's. A saved project named like the space,
+// else the saved project whose folder the focused terminal (or the space) works in (the deepest one),
+// else the space's own name ("~", the home folder, isn't a project).
+function spaceDefaultProject(registry) {
+  const s = spaces().find((x) => x.active);
+  const name = oneLine(s?.name);
+  const named = (registry ?? []).find((p) => p.name.toLowerCase() === name.toLowerCase());
+  if (named) return named.name;
+  if (s && !s.machine) {
+    const f = focused();
+    const cwd = (f?.space === s.id ? f?.cwd : null) || s.folder;
+    const best = (registry ?? []).filter((p) => insideFolder(cwd, p.folder))
+      .sort((x, y) => String(y.folder).length - String(x.folder).length)[0];
+    if (best) return best.name;
+  }
+  return name && name !== "~" ? name : "";
+}
+
+// The "New task" dialog: the board opened bare as an overlay (`mod.open board`: the palette's
+// "Task board: new task", Ctrl+Shift+A), or with props.newTask ({ title?, project? } filled in).
+const isNewTaskDialog = (p) => Boolean(p) && (p.newTask != null ||
+  (p.overlay != null && !p.startMenu && !p.quickTask && !p.priorityMenu && p.open == null));
+
 // Does this running agent work on that project? Its space is named like the project, or it
 // works in the project's saved folder (and not in another saved project nested deeper there).
 function inProject(a, project, registry, cwds) {
@@ -773,6 +800,8 @@ export default class Board extends View {
     if (props()?.quickTask) return this.initQuickTask(cx);
     // ...and the priority dropdown (props.priorityMenu): a short list, nothing to prepare.
     if (props()?.priorityMenu) return;
+    // ...and the "New task" dialog (opened bare: the palette, a key): no board, just one new file.
+    if (isNewTaskDialog(props())) return this.initNewTask(cx);
     this.dir = `${appHome()}/board`;
     this.tasksDir = `${this.dir}/tasks`;
     this.tasks = [];
@@ -804,6 +833,7 @@ export default class Board extends View {
     // Agents on the cards.
     this.sel = null; // the card picked with the keyboard (j/k)
     this.focusMode = false; // Focus: everything but what needs the person fades
+    this.reviewMode = false; // Review: only the Review column, every project's tasks in it
     this.asks = {}; // terminal address -> the question on its screen
     this.askSig = "";
     this.askedAt = 0;
@@ -1057,10 +1087,12 @@ export default class Board extends View {
     // Which tasks each agent has in progress: one in Review while its agent works on another isn't "working".
     const doingBy = new Map();
     for (const t of this.tasks) if (t.column === "doing" && t.agent) doingBy.set(t.agent, [...(doingBy.get(t.agent) ?? []), t.id]);
+    const paneOf = new Map();
+    for (const p of panes()) if (p.terminal && !paneOf.has(p.terminal)) paneOf.set(p.terminal, p);
     for (const task of this.tasks) {
       if (!task.agent) continue;
       const a = live.get(task.agent);
-      const pane = panes().find((p) => p.terminal === task.agent) ?? null;
+      const pane = paneOf.get(task.agent) ?? null;
       if (!a) {
         out.set(task.id, { address: task.agent, kind: "gone", status: alive.has(task.agent) ? "exited" : "gone", since: null, program: null, pane });
         continue;
@@ -1423,6 +1455,7 @@ export default class Board extends View {
       if (first) { this.sel = first.id; this.goToAgent(first, cx); }
       else notify({ title: "No agent waits for you", level: "info", timeout: 2500 });
     } else if (c === "focus") this.setFocusMode(!this.focusMode, cx);
+    else if (c === "review") this.setReviewMode(!this.reviewMode, cx);
     else if (c === "next") this.moveSel(1, cx);
     else if (c === "prev") this.moveSel(-1, cx);
     else if (c === "pick") {
@@ -1430,6 +1463,18 @@ export default class Board extends View {
       const task = this.tasks.find((x) => x.id === this.sel);
       if (task && task.column === "todo" && !task.queued) this.togglePick(task, cx);
     } else if (c === "run") this.runPicked(cx);
+  }
+
+  setReviewMode(on, cx) {
+    this.reviewMode = on;
+    if (on) {
+      if (this.open) this.closeDetail(cx);
+      const list = this.ordered(this.agentStates());
+      if (!list.some((t) => t.id === this.sel)) this.sel = list[0]?.id ?? this.sel;
+    }
+    this.armed = null;
+    this.handle.focus();
+    cx.notify();
   }
 
   setFocusMode(on, cx) {
@@ -1445,7 +1490,7 @@ export default class Board extends View {
 
   // The cards in the order they show: column by column, top to bottom.
   ordered(states) {
-    return COLUMN_IDS.flatMap((c) => this.sorted(this.visible().filter((t) => t.column === c), states));
+    return COLUMN_IDS.flatMap((c) => this.sorted(this.shownTasks().filter((t) => t.column === c), states));
   }
 
   // Within a column: what needs the person first, then results to check, then the rest.
@@ -1552,10 +1597,9 @@ export default class Board extends View {
 
   // ---------- проєкти ----------
 
-  // The shown space's name, as a project for new tasks ("~", the home folder, isn't one).
+  // The shown space's project, for new tasks (the same default as the "New task" dialog).
   spaceProject() {
-    const name = oneLine(spaces().find((s) => s.active)?.name);
-    return name && name !== "~" ? name : "";
+    return spaceDefaultProject(this.registry);
   }
 
   // Projects the board knows: added ones, the ones its tasks use, and the chosen filter.
@@ -1647,6 +1691,15 @@ export default class Board extends View {
 
   visible() {
     return this.filter == null ? this.tasks : this.tasks.filter((t) => t.project === this.filter);
+  }
+
+  // What the columns show: in Review mode everything waiting for review, whatever the project filter.
+  shownTasks() {
+    return this.reviewMode ? this.tasks.filter((t) => t.column === "review") : this.visible();
+  }
+
+  shownColumns() {
+    return this.reviewMode ? COLUMNS.filter((c) => c.id === "review") : COLUMNS;
   }
 
   setFilter(value, cx) {
@@ -1906,6 +1959,143 @@ export default class Board extends View {
         .bg(t.background).text_size(13).text_color(t.foreground))
       .child(div().w_full().whitespace_normal().text_size(11).text_color(this.starting ? t.working : t.dim)
         .child(this.starting ?? hint));
+  }
+
+  // ---------- "New task" from anywhere: a small dialog; the board doesn't have to be open ----------
+
+  initNewTask(cx) {
+    const given = props().newTask ?? {};
+    this.ntRegistry = [];
+    this.ntUsed = new Map(); // project -> how many tasks have it
+    this.ntSaving = false;
+    this.ntError = null;
+    this.ntOnProject = false;
+    this.ntTitle = InputState.new({ placeholder: "What to do… Enter adds it to To do", value: oneLine(given.title) });
+    this.ntDefault = given.project != null ? oneLine(given.project) : spaceDefaultProject([]);
+    this.ntProject = InputState.new({ placeholder: "No project", value: this.ntDefault });
+    for (const input of [this.ntTitle, this.ntProject]) {
+      input.on("submit", (_e, cx) => this.submitNewTask(cx));
+      input.on("change", (_e, cx) => { this.ntError = null; cx.notify(); });
+    }
+    this.ntProject.on("focus", (_e, cx) => { this.ntOnProject = true; cx.notify(); });
+    this.ntProject.on("blur", (_e, cx) => { this.ntOnProject = false; cx.notify(); });
+    this.ntTitle.focus();
+    if (checking()) return;
+    // The projects to pick from: the saved ones and the ones tasks use (most used first). With the saved
+    // folders known, the default can also come from the folder the person works in.
+    cx.spawn(async (cx) => {
+      const dir = `${appHome()}/board`;
+      try { this.ntRegistry = parseRegistry(await readTextFile(`${dir}/projects.json`)); } catch {}
+      try {
+        for (const entry of await fs.readdir(`${dir}/tasks`)) {
+          const name = String(entry).split(/[\\/]/).pop();
+          const id = idOf(name);
+          if (!id) continue;
+          let text = null;
+          try { text = await readTextFile(`${dir}/tasks/${name}`); } catch {}
+          const project = text == null ? "" : parseTask(id, text).project;
+          if (project) this.ntUsed.set(project, (this.ntUsed.get(project) ?? 0) + 1);
+        }
+      } catch {}
+      // A better default, unless the person already changed the field.
+      if (given.project == null && oneLine(this.ntProject.value()) === this.ntDefault) {
+        this.ntDefault = spaceDefaultProject(this.ntRegistry);
+        this.ntProject.set_value(this.ntDefault);
+      }
+      cx.notify();
+    });
+  }
+
+  // Known projects: the most used first, then the saved ones without tasks.
+  ntProjects() {
+    const names = new Map();
+    for (const [p, n] of this.ntUsed) names.set(p.toLowerCase(), { name: p, n: (names.get(p.toLowerCase())?.n ?? 0) + n });
+    for (const p of this.ntRegistry) if (!names.has(p.name.toLowerCase())) names.set(p.name.toLowerCase(), { name: p.name, n: 0 });
+    return [...names.values()].sort((a, b) => b.n - a.n || a.name.localeCompare(b.name)).map((x) => x.name);
+  }
+
+  setNewTaskProject(name, cx) {
+    this.ntProject.set_value(name);
+    this.ntTitle.focus();
+    cx.notify();
+  }
+
+  // Writes the new task's file into To do and closes the dialog. A board open anywhere shows it at once.
+  submitNewTask(cx) {
+    const text = oneLine(this.ntTitle.value());
+    if (this.ntSaving) return;
+    if (!text) return this.ntTitle.focus();
+    // "Herdr-App" typed for the known "herdr-app": one project, not two.
+    const typed = oneLine(this.ntProject.value());
+    const project = this.ntProjects().find((p) => p.toLowerCase() === typed.toLowerCase()) ?? typed;
+    // A long line: the start of it names the task, all of it is the description.
+    const title = text.length > 80 ? `${text.slice(0, 77).trimEnd()}…` : text;
+    const task = {
+      id: newId(), title, project, column: "todo", created: Date.now(),
+      description: text.length > 80 ? text : "", progress: "", extra: [],
+    };
+    const overlay = props().overlay;
+    this.ntSaving = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const dir = `${appHome()}/board/tasks`;
+      try {
+        await fs.mkdir(dir, { recursive: true });
+        await writeTextFile(`${dir}/${fileNameOf(task)}`, serializeTask(task), null);
+      } catch (e) {
+        this.ntSaving = false;
+        this.ntError = `Couldn't save it: ${e?.message ?? e}`;
+        cx.notify();
+        return;
+      }
+      notify({ title: "Added to To do", body: project ? `${title} · ${project}` : title, level: "success", timeout: 3000 });
+      if (overlay) closeOverlay(overlay);
+    });
+  }
+
+  newTaskView(t) {
+    const typed = oneLine(this.ntProject.value()).toLowerCase();
+    const known = this.ntProjects();
+    const chips = known.slice(0, 10);
+    // The project typed or picked, when it isn't among the chips shown: a chip of its own, first.
+    const current = known.find((p) => p.toLowerCase() === typed);
+    if (typed && current && !chips.includes(current)) chips.unshift(current);
+    const field = (state, on) => Input.new(state).w_full().rounded(6).border_1().border_color(on ? t.accent : t.border)
+      .bg(t.background).text_color(t.foreground);
+    const button = (id, label, solid, action) => div().id(id).h(28).px(12).flex().flex_none().items_center().rounded(6)
+      .text_size(12.5).cursor_pointer()
+      .when(solid, (el) => el.bg(t.solid ?? t.accent).text_color(t.solid_foreground ?? t.accent_foreground).hover((s) => s.opacity(0.9)))
+      .when(!solid, (el) => el.border_1().border_color(t.border).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .on_click((_e, cx) => { cx.stop_propagation(); action(cx); })
+      .child(label);
+    return v_flex().id("new-task").w_full().p(14).gap(10).bg(t.popover).text_size(12.8)
+      // Tab: from the title to the project and back.
+      .on_key_down((e, cx) => {
+        if (e.key !== "tab") return;
+        if (this.ntOnProject) this.ntTitle.focus();
+        else this.ntProject.focus();
+        cx.stop_propagation();
+      })
+      .child(h_flex().gap(8).items_center()
+        .child(svg("mods/board/kanban.svg").size(15).flex_none().text_color(t.accent))
+        .child(div().text_size(14).font_semibold().text_color(t.foreground).child("New task"))
+        .child(div().flex_1())
+        .child(div().text_size(11.5).text_color(t.dim).child("goes to To do on the board")))
+      .child(field(this.ntTitle, !this.ntOnProject).h(36).px(10).text_size(14))
+      .child(h_flex().w_full().gap(8).items_center()
+        .child(div().w(56).flex_none().text_size(12).text_color(t.muted).child("Project"))
+        .child(div().flex_1().min_w(0).child(field(this.ntProject, this.ntOnProject).h(30).px(8).text_size(12.8))))
+      .when(chips.length > 0, (el) => el.child(h_flex().w_full().pl(64).gap(6).flex_wrap()
+        .children(chips.map((p, i) => this.chip(`nt-p-${i}`, p, null, p.toLowerCase() === typed, t,
+          (cx) => this.setNewTaskProject(p, cx), { color: projectColor(p, t) })))
+        .child(this.chip("nt-none", "No project", null, !typed, t, (cx) => this.setNewTaskProject("", cx)))))
+      .when(Boolean(this.ntError), (el) => el.child(div().w_full().whitespace_normal().text_size(11.5).text_color(t.blocked)
+        .child(this.ntError)))
+      .child(h_flex().w_full().gap(8).items_center().pt(2)
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(this.ntSaving ? t.working : t.dim)
+          .child(this.ntSaving ? "Adding…" : "Enter adds it · Tab: project · Esc closes"))
+        .child(button("nt-cancel", "Cancel", false, () => closeOverlay(props().overlay)))
+        .child(button("nt-add", "Add to To do", true, (cx) => this.submitNewTask(cx))));
   }
 
   // ---------- the start window: who, model, effort ----------
@@ -2361,13 +2551,23 @@ export default class Board extends View {
   // The "Start with…" button: opens the start window (who, model, effort).
   // Off only when there's neither: none of the project's agents runs and the board can't tell
   // where the project lives.
+  // Herdr stops a mod's draw after 50 ms ("This view could not be re-rendered; interrupted"), so
+  // what every card asks the same is worked out once per draw: `memo(key, f)` keeps f's answer
+  // until the draw ends (outside a draw it just calls f).
+  memo(key, f) {
+    if (!this.drawCache) return f();
+    if (!this.drawCache.has(key)) this.drawCache.set(key, f());
+    return this.drawCache.get(key);
+  }
+
   startButton(task, t, id = "start-with", compact = false) {
-    const target = this.startTarget(task);
-    const running = agentChoices(null, task.project, this.registry).length > 0;
+    const target = this.memo(`target:${oneLine(task.project).toLowerCase()}`, () => this.startTarget(task));
+    const running = this.memo(`running:${oneLine(task.project).toLowerCase()}`,
+      () => agentChoices(null, task.project, this.registry).length > 0);
     const why = !oneLine(task.project)
       ? "Give the task a project first"
       : `No agent of "${task.project}" runs, and no open space or saved folder for it: set its folder with + Project`;
-    const last = target ? lastStartText() : "";
+    const last = target ? this.memo("last-start", lastStartText) : "";
     const tip = [running ? `A running agent of ${oneLine(task.project) || "any project"} (the same session)` : null,
       target?.create ? `a new space in ${target.create.folder}` : target ? `a new tab in ${target.space?.name ?? ""}` : null]
       .filter(Boolean).join(", or ") + (last ? `. Opens on the last choice: ${last}` : "");
@@ -2609,6 +2809,8 @@ export default class Board extends View {
     else if (k === "k" || k === "up") this.moveSel(-1, cx);
     else if (k === "f") this.setFocusMode(!this.focusMode, cx);
     else if (k === "escape" && this.focusMode) this.setFocusMode(false, cx);
+    else if (k === "r") this.setReviewMode(!this.reviewMode, cx);
+    else if (k === "escape" && this.reviewMode) this.setReviewMode(false, cx);
     // X: the card in or out of the run; Esc drops the whole pick.
     else if (k === "x" && task && task.column === "todo" && !task.queued) this.togglePick(task, cx);
     // P: the card's priority, medium -> high -> low -> none -> medium.
@@ -2658,6 +2860,17 @@ export default class Board extends View {
       .child(label)
       .when(count != null, (el) => el.child(div().text_color(t.dim).child(String(count))))
       .when(alert, (el) => el.child(div().size(6).flex_none().rounded(3).bg(t.blocked)));
+  }
+
+  // In Review mode, in place of the project chips: what is shown and the way back.
+  reviewBar(t, count) {
+    const rc = reviewColor(t);
+    return h_flex().w_full().gap(8).px(10).py(8).flex_none().items_center().rounded(8)
+      .border_1().border_color(rc + "66").bg(rc + "14")
+      .child(div().size(8).flex_none().rounded(4).bg(rc))
+      .child(div().flex_1().min_w(0).whitespace_normal().text_size(12.5).text_color(t.foreground)
+        .child(count ? `Everything in Review: ${count} task${count === 1 ? "" : "s"}, all projects` : "Nothing in Review right now"))
+      .child(this.pillButton("review-back", "chevron-left", "Whole board", t, (cx) => this.setReviewMode(false, cx)));
   }
 
   // "Project: All · agent-configs 3 · ... · No project": open tasks in each,
@@ -2958,6 +3171,8 @@ export default class Board extends View {
       : col.id === "todo" && task.queued ? this.queueOf(task.queued).findIndex((x) => x.id === task.id) + 1 : 0;
     // Tasks waiting behind this one, in its agent's queue.
     const behind = col.id === "doing" && task.agent ? this.queueOf(task.agent).length : 0;
+    const goButton = done ? null : this.agentButton(task, state, t, `go-${task.id}`);
+    const startIcon = col.id === "todo" ? this.startButton(task, t, `startw-${task.id}`, true) : null;
     const content = v_flex().flex_1().min_w(0).gap(6).p(10)
       .child(div().w_full().flex().flex_row().gap(8)
         .when(pickable, (el) => el.child(this.pickBox(task, tickAt >= 0, t)))
@@ -2981,15 +3196,14 @@ export default class Board extends View {
         .when(ci > 0, (el) => el.child(this.iconButton(`back-${task.id}`, "chevron-left", t, null, (cx) => this.setColumn(task, COLUMN_IDS[ci - 1], cx), "Move back")))
         .when(!done, (el) => el.child(this.priorityButton(task, t, `prio-${task.id}`)))
         .when(count.total > 0, (el) => el.child(this.checkBadge(count, t, `count-${task.id}`)))
-        .when(this.filter == null && Boolean(task.project), (el) => el.child(this.projectBadge(task.project, t)))
+        .when((this.filter == null || this.reviewMode) && Boolean(task.project), (el) => el.child(this.projectBadge(task.project, t)))
         .child(div().flex_1())
         // To do: hand it to a running agent or start a new session.
-        .when(col.id === "todo" && this.startButton(task, t, `startw-${task.id}`, true) != null,
-          (el) => el.child(this.startButton(task, t, `startw-${task.id}`, true)))
+        .when(Boolean(startIcon), (el) => el.child(startIcon))
         // A small next task for the same agent, in its session.
         .when(!done && Boolean(state) && state.kind !== "gone", (el) => el.child(this.iconButton(`more-${task.id}`, "plus", t, null,
           () => this.openQuickTask(task, state.address), "New task for this agent (the same session)")))
-        .when(!done && this.agentButton(task, state, t, `go-${task.id}`) != null, (el) => el.child(this.agentButton(task, state, t, `go-${task.id}`)))
+        .when(!done && Boolean(goButton), (el) => el.child(goButton))
         .child(this.iconButton(`copy-${task.id}`, "link", t, null, (cx) => this.copyLink(task, cx), "Copy task link for an agent"))
         .when(done, (el) => el.child(this.archiveButton(task, t, `arch-${task.id}`)))
         .child(this.deleteButton(task, t, `del-${task.id}`))
@@ -3011,7 +3225,7 @@ export default class Board extends View {
   }
 
   column(col, t, narrow, states) {
-    const items = this.sorted(this.visible().filter((x) => x.column === col.id), states);
+    const items = this.sorted(this.shownTasks().filter((x) => x.column === col.id), states);
     const cards = items.length
       ? items.map((task) => this.card(task, col, t, states))
       : [div().px(6).py(10).text_size(12).text_color(t.dim).child(col.empty)];
@@ -3150,9 +3364,15 @@ export default class Board extends View {
 
   render() {
     const t = theme();
+    this.drawCache = new Map();
+    try { return this.draw(t); } finally { this.drawCache = null; }
+  }
+
+  draw(t) {
     if (props()?.startMenu) return this.startMenu(t);
     if (props()?.quickTask) return this.quickTaskView(t);
     if (props()?.priorityMenu) return this.priorityMenu(t);
+    if (isNewTaskDialog(props())) return this.newTaskView(t);
     const zoom = Number(settings()?.zoom) || 1;
     const narrow = this.width > 0 && this.width / zoom < NARROW;
     const open = this.visible().filter((x) => x.column !== "done").length;
@@ -3170,6 +3390,18 @@ export default class Board extends View {
       .on_click((_e, cx) => { cx.stop_propagation(); this.setFocusMode(!this.focusMode, cx); })
       .child(svg("mods/board/focus.svg").size(13))
       .child("Focus");
+    // Review: only what waits for the person's check, from every project.
+    const inReview = this.tasks.filter((x) => x.column === "review").length;
+    const rc = reviewColor(t);
+    const reviewButton = h_flex().id("review-mode").h(26).px(9).gap(5).flex_none().items_center().rounded(6)
+      .border_1().border_color(this.reviewMode ? rc : t.border).when(this.reviewMode, (el) => el.bg(rc + "26"))
+      .text_size(12).text_color(this.reviewMode ? rc : t.muted).cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip("Show everything in Review, from every project · R, or Esc to leave")
+      .on_click((_e, cx) => { cx.stop_propagation(); this.setReviewMode(!this.reviewMode, cx); })
+      .child(svg("mods/board/check.svg").size(13))
+      .child("Review")
+      .child(div().text_color(this.reviewMode ? rc : t.dim).child(String(inReview)));
     const header = h_flex().w_full().gap(10).items_center().flex_none()
       .child(div().text_size(16).font_semibold().child("Task board"))
       .child(div().text_size(12).text_color(t.dim).child(this.loaded ? `${open} open` : "loading…"))
@@ -3177,7 +3409,8 @@ export default class Board extends View {
       .when(checks > 0, (el) => el.child(div().text_size(12).font_medium().text_color(reviewColor(t)).child(`${checks} to review`)))
       .child(div().flex_1())
       .when(!shown && !narrow, (el) => el.child(div().text_size(11).text_color(t.dim)
-        .child("j/k move · Enter go to agent · O open · X pick · P priority · F focus")))
+        .child("j/k move · Enter go to agent · O open · X pick · P priority · F focus · R review")))
+      .when(!shown, (el) => el.child(reviewButton))
       .when(!shown, (el) => el.child(focusButton));
 
     // NEXT MOVE: the task that has waited for the person the longest.
@@ -3217,9 +3450,9 @@ export default class Board extends View {
       ? this.detail(shown, t, narrow, states)
       : narrow
         ? v_flex().id("board-scroll").w_full().flex_1().min_h(0).overflow_y_scrollbar().on_mouse_down("left", takeKeys)
-            .child(v_flex().w_full().gap(12).children(COLUMNS.map((c) => this.column(c, t, narrow, states))))
+            .child(v_flex().w_full().gap(12).children(this.shownColumns().map((c) => this.column(c, t, narrow, states))))
         : div().id("board-columns").flex().flex_row().w_full().gap(12).flex_1().min_h(0).on_mouse_down("left", takeKeys)
-            .children(COLUMNS.map((c) => this.column(c, t, narrow, states)));
+            .children(this.shownColumns().map((c) => this.column(c, t, narrow, states)));
 
     return v_flex().id("board-root").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
       .on_size_change((size, cx) => {
@@ -3228,10 +3461,11 @@ export default class Board extends View {
       .size_full().p(14).gap(12).bg(t.background).text_color(t.foreground)
       .child(header)
       .when(!shown && Boolean(nextMove), (el) => el.child(nextMove))
-      .when(!shown, (el) => el.child(this.filterRow(t, states)))
-      .when(!shown && Boolean(this.newProject), (el) => el.child(this.newProjectRow(t)))
-      .when(!shown && !this.newProject && Boolean(this.filter), (el) => el.child(this.projectInfo(t)))
-      .when(!shown, (el) => el.child(addRow))
+      .when(!shown && this.reviewMode, (el) => el.child(this.reviewBar(t, inReview)))
+      .when(!shown && !this.reviewMode, (el) => el.child(this.filterRow(t, states)))
+      .when(!shown && !this.reviewMode && Boolean(this.newProject), (el) => el.child(this.newProjectRow(t)))
+      .when(!shown && !this.reviewMode && !this.newProject && Boolean(this.filter), (el) => el.child(this.projectInfo(t)))
+      .when(!shown && !this.reviewMode, (el) => el.child(addRow))
       .when(Boolean(this.broken), (el) => el.child(banner(this.broken, t.blocked)))
       .when(Boolean(this.registryBroken) && !this.broken, (el) => el.child(banner(this.registryBroken, t.blocked)))
       .when(Boolean(this.notice) && !this.broken, (el) => el.child(banner(this.notice, t.muted)))

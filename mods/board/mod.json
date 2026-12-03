@@ -1,7 +1,19 @@
 {
   "place": "none",
   "title": "Task board",
+  "overlay": {
+    "kind": "dialog",
+    "width": 540
+  },
   "palette": [
+    {
+      "title": "Task board: new task",
+      "command": "mod.open",
+      "args": {
+        "name": "board"
+      },
+      "words": "new task add todo quick inbox нова задача додати швидко"
+    },
     {
       "title": "Task board: open in a new tab",
       "command": "tab.new",
@@ -29,6 +41,11 @@
       "title": "Task board: Focus (only what needs you)",
       "command": "board.focus",
       "words": "board focus needs you фокус"
+    },
+    {
+      "title": "Task board: Review (everything waiting for review)",
+      "command": "board.review",
+      "words": "board review check finished all projects ревю ревʼю перевірити готове"
     }
   ]
 }

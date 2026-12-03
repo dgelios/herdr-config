@@ -383,3 +383,40 @@ clashes with ours). Its ideas were built into our `mods/board` instead:
 - Not tried by hand by the agent that built it (it can't click in the window): clicks on rows and Enter. Screenshots
   of every state were checked through a throwaway mod that opened the dialog with test props (removed afterwards).
 - Backup of the code before this: `board/code-backup/main.before-effort.js`.
+
+## "New task" from anywhere; agents add tasks too (2026-12-02)
+
+- **Ctrl+Shift+A** (`keys.json` global: `"ctrl-shift-a": "mod.open:board"`) or the palette's **"Task board: new task"**
+  (`mods/board/mod.json` palette entry, `mod.open {name: "board"}`) opens a small dialog; the board needn't be open.
+  `mod.json` now has `"overlay": {"kind": "dialog", "width": 540}`, so `mod.open board` means this dialog (pressing the
+  key again closes it). In `main.js`, `isNewTaskDialog(props())`: the board opened as an overlay with none of
+  `startMenu` / `quickTask` / `priorityMenu` / `open`, or with `props.newTask` (`{title?, project?}` to fill in).
+- The dialog: title field (focused), Project field + chips (projects tasks use, most used first, then the saved ones;
+  "No project"), Cancel / "Add to To do". Enter in either field adds; Tab switches fields; Esc closes. A typed project
+  that differs only in case becomes the known one. Over 80 chars: shortened title, whole text as description. It
+  writes the file itself (To do, newest on top), toasts "Added to To do", closes.
+- Default project = `spaceDefaultProject(registry)`: a saved project named like the shown space, else the saved
+  project whose folder holds the focused terminal's cwd (or the space's folder; deepest wins), else the space's name
+  ("~" = none). The board's own "+" field (filter "All") uses the same function now.
+- Agents: `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` (sub-bullet "Adding a task" under Task board) explain the file
+  format and ask an agent that notices a separate problem to put it in To do (no `agent:` line, check for duplicates,
+  mention it in its report). The task-file note (`NOTE`) got one sentence about it too, so agents without those files
+  (OpenCode, Antigravity) see it in any board task; changing `NOTE` rewrote all task files once, as designed.
+- Tested: dialog screenshot; saving (a temporary auto-submit, removed); a Haiku helper given a made-up side problem
+  created a correct To do file from the CLAUDE.md text alone (test file deleted). Not tried by hand: typing, Tab, clicks.
+
+## Board: Review filter (2026-12-02)
+
+- Header button "Review N" (next to Focus), key R, palette "Task board: Review…" (`board.review`): `reviewMode`
+  shows only the Review column with every project's review tasks (ignores the project filter; cards show the
+  project badge). The project chips/add row are replaced by a bar with "Whole board". R / Esc / the button leave.
+  Not remembered between restarts. Backup before: `board/code-backup/main.before-review-filter.js`.
+
+## Board: 50 ms draw limit (2026-12-02)
+
+- Herdr stops a mod's `render()` after 50 ms (events/tasks: 500 ms; herdr-app `crates/herdr-shell/src/engine/quickjs/sandbox.rs`)
+  and shows "This view could not be re-rendered; showing the last version that worked — interrupted" until a draw succeeds.
+- The board drew in ~45–50 ms (each To do card computed "Start with…" twice: `lastStartText()` parses the 67 KB
+  shared `board.model-lists`, `agentChoices()` reads panes/agents). Now `memo(key, f)` caches such per-draw answers
+  (`drawCache`, only during `render`), the card builds its start/go buttons once, `agentStates` calls `panes()` once.
+  Measured 45 → 11 ms with 21 tasks. Keep per-card work cheap; anything the same for every card goes through `memo`.
