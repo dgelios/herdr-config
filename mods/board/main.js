@@ -995,6 +995,7 @@ export default class Board extends View {
     this.tasks = [];
     this.raw = new Map(); // id -> текст файлу, який ми бачили востаннє
     this.files = new Map(); // id -> назва файлу зараз
+    this.waiting = []; // змінені шляхи, що прийшли, поки дошка зберігала свою зміну
     this.projectsFile = `${this.dir}/projects.json`;
     this.registry = []; // проєкти, додані через "+ Project": { name, folder }
     this.registryRaw = null;
@@ -1228,10 +1229,87 @@ export default class Board extends View {
       files.set(id, name);
       byId.set(id, task);
     }
-    const tasks = [...byId.values()];
-    tasks.sort((a, b) => a.created - b.created || a.id.localeCompare(b.id));
     let regText = null;
     try { regText = await readTextFile(this.projectsFile); } catch {}
+    return this.adopt(raw, files, regText, byId);
+  }
+
+  // What one watch batch changed, reading only what it names: a task file, projects.json, and
+  // the task folder's list only when the batch names the folder alone.
+  // A batch naming the board folder (the watch lost track: "refresh everything"), a path outside
+  // it, or a file whose id another file already holds (a rename caught halfway) means
+  // everything is read again. Returns whether anything changed.
+  async applyPaths(paths) {
+    const key = (p) => String(p).replace(/\\/g, "/").replace(/^\/\/\?\//, "").replace(/\/+$/, "").toLowerCase();
+    const root = key(this.dir);
+    const tasksKey = key(this.tasksDir);
+    let all = !this.loaded || this.broken != null || !paths.length;
+    let list = false;
+    let registry = false;
+    const names = new Set();
+    for (const p of paths) {
+      if (all) break;
+      const k = key(p);
+      if (k === root || !k.startsWith(`${root}/`)) all = true;
+      else if (k === key(this.projectsFile)) registry = true;
+      else if (k === tasksKey) list = true;
+      else if (k.startsWith(`${tasksKey}/`) && !k.slice(tasksKey.length + 1).includes("/")) {
+        names.add(String(p).replace(/\\/g, "/").replace(/\/+$/, "").split("/").pop());
+      }
+      // Anything else under board/ (the archive, a review): not on the board.
+    }
+    if (all) return this.reload();
+    // The folder is named with every file that came, went or was saved (Windows reports it
+    // beside them): its list is read only when the batch names no file in it.
+    if (list && !names.size) {
+      let listed;
+      try {
+        listed = (await fs.readdir(this.tasksDir)).map((n) => String(n).split(/[\\/]/).pop());
+      } catch {
+        return this.reload(); // the folder itself went: as at start
+      }
+      const now = new Set(listed);
+      const known = new Set(this.files.values());
+      for (const n of listed) if (!known.has(n)) names.add(n);
+      for (const n of known) if (!now.has(n)) names.add(n);
+    }
+    const read = [];
+    for (const name of names) {
+      const id = idOf(name);
+      if (!id) continue;
+      let text;
+      try { text = await readTextFile(`${this.tasksDir}/${name}`); } catch { continue; }
+      read.push([name, id, text]);
+    }
+    if (!read.length && !registry) return false;
+    let regText = this.registryRaw;
+    if (registry) {
+      regText = null;
+      try { regText = await readTextFile(this.projectsFile); } catch {}
+    }
+    // Gone ones first: a rename within the batch frees the id before its new name takes it.
+    read.sort((a, b) => (a[2] == null ? 0 : 1) - (b[2] == null ? 0 : 1));
+    const raw = new Map(this.raw);
+    const files = new Map(this.files);
+    for (const [name, id, text] of read) {
+      const cur = files.get(id);
+      if (text == null) {
+        if (cur === name) { files.delete(id); raw.delete(id); }
+      } else if (cur != null && cur !== name) {
+        return this.reload();
+      } else {
+        files.set(id, name);
+        raw.set(id, text);
+      }
+    }
+    return this.adopt(raw, files, regText);
+  }
+
+  // Shows what was read: the task texts and file names by id, projects.json's text (and the
+  // tasks already parsed from those texts). Returns whether anything changed since last time.
+  adopt(raw, files, regText, parsed = null) {
+    const tasks = [...raw].map(([id, text]) => parsed?.get(id) ?? parseTask(id, text));
+    tasks.sort((a, b) => a.created - b.created || a.id.localeCompare(b.id));
     const changed = !this.loaded || this.broken != null || raw.size !== this.raw.size || regText !== this.registryRaw ||
       [...raw].some(([k, v]) => this.raw.get(k) !== v) || [...files].some(([k, v]) => this.files.get(k) !== v);
     this.registryRaw = regText;
@@ -1728,23 +1806,33 @@ export default class Board extends View {
     cx.notify();
   }
 
+  // One change shows by reading what changed, not the whole folder. The next watch starts
+  // before the batch is read: the folder is never left without a waiting watch (an idle one may
+  // be reclaimed, and what changed meanwhile would be lost), and what changes while the batch
+  // is read comes in the next one. Only a new watch with nothing before it reads everything.
   async watchLoop(cx) {
+    let w;
+    try {
+      w = this.watch = watchFolder(this.dir);
+    } catch {
+      return this.pollFallback(cx);
+    }
+    await this.refresh(cx);
     for (;;) {
+      let paths;
+      try {
+        paths = await w;
+      } catch {
+        return this.pollFallback(cx);
+      }
       if (this.stopped) return;
-      let w;
       try {
         w = this.watch = watchFolder(this.dir);
       } catch {
+        await this.refresh(cx);
         return this.pollFallback(cx);
       }
-      // Стеження могли забрати й видати заново: перечитуємо, щоб нічого не пропустити.
-      await this.refresh(cx);
-      try {
-        await w;
-      } catch {
-        return this.pollFallback(cx);
-      }
-      await this.refresh(cx);
+      await this.refreshPaths(paths, cx);
     }
   }
 
@@ -1758,6 +1846,18 @@ export default class Board extends View {
   async refresh(cx) {
     if (this.stopped || this.busy) return;
     if (await this.reload()) cx.notify();
+  }
+
+  // A watch batch. While a change of the board's own is saved, it waits: act() reads it after.
+  async refreshPaths(paths, cx) {
+    if (this.stopped) return;
+    if (this.busy) {
+      for (const p of paths) this.waiting.push(p);
+      // Too many to go one by one: as a batch naming the board folder, everything is read once.
+      if (this.waiting.length > 500) this.waiting = [this.dir];
+      return;
+    }
+    if (await this.applyPaths(paths)) cx.notify();
   }
 
   // Read, change, write back — always on the file as it is now, so an agent's
@@ -1791,6 +1891,8 @@ export default class Board extends View {
       }
       this.busy = false;
       await this.reload();
+      // Changes reported while saving: the reload may have read those files just before them.
+      if (this.waiting.length && !this.busy) await this.applyPaths(this.waiting.splice(0));
       cx.notify();
     });
   }
