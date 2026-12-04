@@ -28,6 +28,29 @@ const KNOWN = "new-menu.agents";
 const PLACE = "my-agents.newPlace";
 
 
+// Terminals whose agent has quit while the shell around it stayed open (agents start as
+// `pwsh -NoExit -Command "& 'claude' …"`): the shell itself is in front again. Same check as
+// quitAddresses() in mods/board/main.js; keep both the same.
+const SHELLS = new Set(["pwsh", "powershell", "cmd", "bash", "zsh", "fish", "sh", "dash", "ksh", "tcsh", "csh", "nu", "elvish", "xonsh"]);
+function quitAddresses(all = terminals()) {
+  const out = new Set();
+  for (const x of all) {
+    const fg = x.foreground;
+    if (x.state !== "live" || !fg || fg.pid == null || fg.pid !== x.pid) continue;
+    if (SHELLS.has(String(fg.name ?? "").toLowerCase().replace(/\.exe$/, ""))) out.add(x.address);
+  }
+  return out;
+}
+
+// The panes of a space's agents that still run, in tab order. Plain shells and shells left
+// after an agent quit are not sessions: the side-by-side button leaves them where they are.
+function agentPanes(sp, all = panes()) {
+  const quit = quitAddresses();
+  const mine = new Set(agents().filter((a) => a.space === sp.id && !quit.has(a.address)).map((a) => a.address));
+  const ids = new Set(sp.tabs.map((tab) => tab.id));
+  return all.filter((p) => p.terminal && mine.has(p.terminal) && ids.has(p.tab));
+}
+
 // A folder for people: the home folder as ~.
 function shortFolder(folder, machine) {
   if (!folder) return "~";
@@ -133,8 +156,7 @@ export default class Agents extends View {
       for (;;) {
         const c = await nextCommand();
         if (c === "job") await this.runJob(cx);
-        if (c === "clear-line") await clearLine();
-      }
+        if (c === "clear-line") await clearLine();      }
     });
   }
 
@@ -307,15 +329,19 @@ export default class Agents extends View {
     openOverlay({ mod: "my-agents", kind: "popup", width: 240, height: 79 + (1 + Math.max(1, cached)) * 31, props: { newMenu: target } });
   }
 
-  // Puts every terminal of a space's other tabs into its shown tab, side by side: each one
-  // splits the biggest tile along its longer side, so 2 are a row, 3 one + two stacked, 4 a grid.
+  // Puts the space's running agents (only those: see agentPanes) into one tab, side by side:
+  // the shown tab when an agent is there, else the first tab with one. Each splits the biggest
+  // tile along its longer side, so 2 are a row, 3 one + two stacked, 4 a grid.
   gather(sp, cx) {
-    const all = panes();
-    const ids = new Set(sp.tabs.map((tab) => tab.id));
-    const target = sp.tabs.find((tab) => tab.active) ?? sp.tabs[0];
-    const anchor = anchorPane(sp.id, all);
-    const moving = all.filter((p) => p.terminal && ids.has(p.tab) && p.tab !== target?.id).map((p) => p.terminal);
-    if (!anchor || !moving.length || this.moving) return;
+    const mine = agentPanes(sp);
+    const tabsWith = new Set(mine.map((p) => p.tab));
+    if (tabsWith.size < 2 || this.moving) return;
+    const shown = sp.tabs.find((tab) => tab.active) ?? sp.tabs[0];
+    const target = tabsWith.has(shown?.id) ? shown : sp.tabs.find((tab) => tabsWith.has(tab.id));
+    const here = mine.filter((p) => p.tab === target.id);
+    const anchor = (here.find((p) => p.focused) ?? here.at(-1))?.pane;
+    const moving = mine.filter((p) => p.tab !== target.id).map((p) => p.terminal);
+    if (!anchor || !moving.length) return;
     this.moving = true;
     run("space.select", { id: sp.id });
     run("tab.select", { id: target.id });
@@ -350,13 +376,12 @@ export default class Agents extends View {
     });
   }
 
-  // On a hovered space header: side by side when its sessions are in several tabs,
-  // back to tabs when they share one.
+  // On a hovered space header: side by side when its running agents are in several tabs,
+  // back to tabs when its shown tab holds several terminals.
   arrangeButton(t, sp) {
     const all = panes();
-    const ids = new Set(sp.tabs.map((tab) => tab.id));
     const target = sp.tabs.find((tab) => tab.active) ?? sp.tabs[0];
-    const tabsWith = new Set(all.filter((p) => p.terminal && ids.has(p.tab)).map((p) => p.tab));
+    const tabsWith = new Set(agentPanes(sp, all).map((p) => p.tab));
     const inTarget = all.filter((p) => p.terminal && p.tab === target?.id).length;
     const join = tabsWith.size > 1;
     if (!join && inTarget < 2) return null;

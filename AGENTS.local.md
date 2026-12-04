@@ -91,6 +91,11 @@
   (`terminal.keep {place:"tab"}`). Mod commands apply a moment later and park is async in core, so
   each step waits for `panes()` to show it (`waitFor`, cx.sleep polling); firing park+keep in one tick
   leaves the terminal parked without a pane. Mod panes (Task board) are never moved.
+- Side by side takes **only the space's running agents** (fixed 2026-12-04, the person asked): `agentPanes(sp)` in
+  `mods/my-agents/main.js` = `agents()` of that space minus shells whose agent quit (`quitAddresses`, a copy of the
+  board's). Plain shells and leftover `pwsh -NoExit` shells stay in their tabs. Before, it pulled every terminal of the
+  space, so six old empty PowerShells piled into one tab. Target: the shown tab if an agent is there, else the first tab
+  with one. The button shows only when the space's agents are in 2+ tabs. Tested with fake agents (node + OSC 7501).
 
 ## "Open beside" / "Back to separate tabs" everywhere (2026-12-02)
 
