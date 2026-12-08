@@ -1,7 +1,7 @@
 ---
 title: Ревью функціоналу та фікс багів борды.
 project: herdr-app
-column: review
+column: done
 created: 1796288014211
 priority: high
 agent: t5m

@@ -1,7 +1,7 @@
 ---
 title: Через зміну однієї картки дошка двічі перечитує всі задачі
 project: herdr-app
-column: review
+column: done
 created: 1796289489933
 agent: t5p
 session: claude:d2668806-cbab-4d27-876d-bb037667610b

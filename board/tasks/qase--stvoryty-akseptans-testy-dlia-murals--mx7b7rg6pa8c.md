@@ -1,7 +1,7 @@
 ---
 title: Створити Аксептанс тести для Murals
 project: QASE
-column: review
+column: done
 created: 1796287528374
 priority: high
 agent: t5k

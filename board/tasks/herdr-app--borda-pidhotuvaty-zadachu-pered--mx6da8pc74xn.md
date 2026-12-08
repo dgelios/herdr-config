@@ -1,9 +1,12 @@
 ---
 title: Борда: підготувати задачу перед запуском (план, підзадачі)
 project: herdr-app
-column: todo
+column: review
 created: 1796230537104
 priority: low
+agent: t6k
+session: claude:77865df1-edee-480f-b798-2f89aaff00b1
+started: 1796717538493
 ---
 <!-- Herdr task board. Agent: as soon as you start working on this task, change "column: todo" to "column: doing" in the header above, add the line "agent: <the value of $HC_TERMINAL_ID>" to it (your terminal's address, e.g. agent: t17; skip it if that variable isn't set) and save the file. When you have finished the work, set "column: review": the person checks the result. Set "column: done" only after the person has reviewed and accepted it (or tells you to). Write your progress, findings and results under the "## Progress" heading at the end of this file (add to what's there, don't remove it); write steps as "- [ ]" / "- [x]" checkboxes (the card counts them). When you finish, end the Progress with a short "### Result" block: 1-3 lines on what was done and a link to the result (a URL, or a file as [name](<C:/path/to/file>)); the board's Review card shows that block. Don't change the task's description between this comment and that heading. Keep the header lines as they are. Noticed a separate problem that isn't part of this task? Don't lose it: add it as a new task file in this folder (header: title, project, column: todo, created; a new id at the end of its file name) and mention it in your Progress. -->
 
@@ -18,3 +21,22 @@ priority: low
 Джерело: задача «Аналіз ідей для нашої борди» (herdr-app--analiz-idei-dlia-nashoi-bordy--mx6bvgsd0dd0.md), розділ Progress → «Топ-10 ідей».
 
 ## Progress
+
+План і зроблене (Claude Code, t6k, 2026-12-08):
+- [x] Формат файлу: нові рядки заголовка `refine: working|ready|approved`, `planner: <термінал>` (хто готує план), `parent: <id>` (підзадача)
+- [x] Інструкція для агента-планувальника окремим файлом `mods/board/refine.md` (розділи Мета / Кроки / Як перевірити, що готово / Що потрібно від мене; питання; підзадачі з `parent:`)
+- [x] Кнопка «Refine…» у відкритій задачі (To do) і іконка-паличка на картках To do: те саме вікно вибору агента / моделі / effort, але агент лише готує план; задача лишається в To do
+- [x] Картка й відкрита задача показують стан плану: MAKING A PLAN / PLAN · N QUESTIONS FOR YOU (+ Answer) / PLAN READY (+ Approve plan) / PLAN APPROVED; у відкритій задачі — поле відповіді агенту прямо з борди, план показано відформатованим (кнопка Edit); у шапці «N plans to approve», у NEXT MOVE — перше питання плану
+- [x] Підзадачі: на картці «3 of 5 subtasks» (архівовані теж рахуються як готові), у підзадачі — «Part of “…”», у відкритій задачі список підзадач і «Run N subtasks one by one with…»
+- [x] Після Approve: Start пропонує першою сесію, що готувала план (та сама розмова); агент отримує «план затверджено: йди за кроками й пройди перевірки»
+- [x] Перевірка: `herdr-app check`, скриншоти всіх станів (фейкові агенти), живий тест із Haiku (план, питання, відповідь, розбиття на 3 підзадачі)
+- [x] Нотатки в AGENTS.local.md, рядок «Preparing a task» у ~/.claude/CLAUDE.md і ~/.codex/AGENTS.md
+
+Знахідки по ходу:
+- Борда з ~60 задачами малювалася ~52 мс і Herdr обривав малювання («could not be re-rendered — interrupted»; ліміт 50 мс). Причина — розбір текстів кожної картки на кожному малюванні. Тепер розібране кешується по задачі, колонки сортуються раз за малювання: 52 → 25 мс.
+- Haiku спершу поставив `refine: ready` до того, як написав план, і раз записав у `parent:` число `created` замість id. Інструкцію уточнено (id тепер прямо в повідомленні), а борда розуміє й такий `parent:`.
+- Під час тесту тестова вкладка з автозапуском перезапускалась при кожному збереженні коду і запустила зайві сесії Haiku: їх закрито, дублікатів не з'явилося. Усі тестові задачі, вкладки й фейкові агенти прибрано.
+- Не перевірено руками: самі кліки (Approve, Send, Refine у вікні) — агент не може клікати; логіка за ними перевірена через ті самі записи у файл і `hc send`.
+
+### Result
+Борда вміє готувати задачу перед запуском: «Refine…» → агент пише план (Мета / Кроки / Як перевірити / Що потрібно від мене), ставить питання, ділить велику задачу на підзадачі («3 of 5 subtasks»); ти погоджуєш план (Approve), потім Start. Код: [main.js](<C:/Users/Gelios/.config/herdr-app/mods/board/main.js>), інструкція агенту: [refine.md](<C:/Users/Gelios/.config/herdr-app/mods/board/refine.md>), нотатки: [AGENTS.local.md](<C:/Users/Gelios/.config/herdr-app/AGENTS.local.md>).

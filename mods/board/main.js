@@ -21,6 +21,10 @@
 // stopped (a question, a pause) keeps its task in progress and the queue waits.
 // "New task" from anywhere (Ctrl+Shift+A, the palette's "Task board: new task": `mod.open board`): the board opened bare as
 // an overlay is a small dialog (title, project = the shown space's by default) that writes one new To do file.
+// "Refine…": the start window again, but the agent only prepares the task (mods/board/refine.md): it rewrites the
+// description into Goal / Steps / Done when / Needs from you, asks its questions (answered from the opened task), and may
+// split it into subtasks ("parent: <id>", "3 of 5 subtasks" on the card). The task stays in To do ("refine: working",
+// "ready", "approved"); the person approves the plan, then Start offers the session that made it.
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView, ScrollHandle } from "gpui-base";
@@ -51,7 +55,11 @@ const NARROW = 760; // вужче за це колонки стають одна
 // started: when the board handed the task to an agent that was already running.
 // session: the agent's own conversation ("claude:<id>", "codex:<id>"), when the board knows it, so
 // Continue can resume it; past_agents: the terminals that worked on it before the current one.
-const KNOWN_KEYS = ["title", "project", "column", "created", "priority", "agent", "queued", "queued_at", "started", "session", "past_agents"];
+// refine: the plan before the work ("working": an agent makes it, "ready": it waits for the person,
+// "approved": the person agreed); planner: the terminal making the plan (To do only);
+// parent: the task this one is a part of (a subtask), by id.
+const KNOWN_KEYS = ["title", "project", "column", "created", "priority", "agent", "queued", "queued_at", "started", "session", "past_agents",
+  "refine", "planner", "parent"];
 const SESSION_RE = /^(claude|codex):[A-Za-z0-9-]+$/;
 // priority: high / medium / low / none. A task without the line is medium: the default, never written.
 // "none" is a priority taken off on purpose. High is red, medium yellow, low light blue.
@@ -80,6 +88,13 @@ const priorityDef = (id) => PRIORITIES.find((p) => p.id === id) ?? NO_PRIORITY;
 const priorityColor = (id, t) => (id === "high" ? t.ansi1 ?? t.blocked : id === "medium" ? t.ansi3 ?? t.working
   : id === "low" ? t.ansi6 ?? t.ansi4 ?? t.muted : t.muted);
 const ADDRESS_RE = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?$/;
+const ID_RE = /^[A-Za-z0-9_-]+$/;
+// What people (or agents) might write for the plan's state.
+const REFINE_ALIASES = {
+  working: "working", planning: "working", refining: "working", started: "working",
+  ready: "ready", done: "ready", "plan ready": "ready", review: "ready",
+  approved: "approved", ok: "approved", accepted: "approved", yes: "approved",
+};
 
 // Written into every task file, right under the header: the instructions an agent sees.
 const NOTE = "<!-- Herdr task board. Agent: as soon as you start working on this task, change \"column: todo\" " +
@@ -237,6 +252,11 @@ function parseTask(id, text) {
     session: SESSION_RE.test(oneLine(meta.session)) ? oneLine(meta.session) : "",
     // Who worked on it before the current agent, oldest first.
     pastAgents: oneLine(meta.past_agents).split(/[\s,]+/).filter((x) => x && ADDRESS_RE.test(x)),
+    // Its plan: "" (none asked for), "working", "ready" or "approved"; and who makes it.
+    refine: REFINE_ALIASES[oneLine(meta.refine).toLowerCase()] ?? "",
+    planner: ADDRESS_RE.test(oneLine(meta.planner)) ? oneLine(meta.planner) : "",
+    // A subtask: the id of the task it's a part of.
+    parent: ID_RE.test(oneLine(meta.parent)) && oneLine(meta.parent) !== id ? oneLine(meta.parent) : "",
     description,
     progress,
     extra,
@@ -250,12 +270,17 @@ function serializeTask(task) {
     `column: ${task.column}`,
     `created: ${task.created}`,
     ...(priorityOf(task) !== DEFAULT_PRIORITY ? [`priority: ${priorityOf(task)}`] : []),
+    ...(oneLine(task.parent) ? [`parent: ${oneLine(task.parent)}`] : []),
+    ...(task.refine ? [`refine: ${task.refine}`] : []),
+    // The planner only means something while the task waits in To do.
+    ...(task.column === "todo" && oneLine(task.planner) ? [`planner: ${oneLine(task.planner)}`] : []),
     ...(oneLine(task.agent) ? [`agent: ${oneLine(task.agent)}`] : []),
     ...(task.pastAgents?.length ? [`past_agents: ${task.pastAgents.join(", ")}`] : []),
     ...(oneLine(task.session) ? [`session: ${oneLine(task.session)}`] : []),
     // A queue only means something in To do: a task that moved on drops it.
     ...(task.column === "todo" && oneLine(task.queued) ? [`queued: ${oneLine(task.queued)}`, `queued_at: ${task.queuedAt || Date.now()}`] : []),
-    ...(task.started && task.column !== "todo" ? [`started: ${task.started}`] : []),
+    // In To do only while a plan is being made: a planner that hasn't said anything yet isn't "gone".
+    ...(task.started && (task.column !== "todo" || inPlanning(task)) ? [`started: ${task.started}`] : []),
     ...(task.extra ?? []),
   ];
   const body = cleanText(task.description);
@@ -308,6 +333,8 @@ const MODEL_LISTS = "board.model-lists"; // shared: the last list each agent gav
 const LAST_MODEL = "board.last-model"; // shared: the model last picked per agent (before effort was added; read once)
 // shared: { agent: "<key>", picks: { "<key>": { model, effort } } }: what the start window opens with.
 const LAST_START = "board.last-start";
+// shared, the same shape: what the start window opens with when it starts a planning agent (Refine).
+const LAST_REFINE = "board.last-refine";
 
 // Effort (how hard the model thinks), weakest first. Agents name the levels themselves; these are the usual ones.
 const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
@@ -502,9 +529,100 @@ async function waitUntil(cx, ok, ms) {
 // What a new session gets as its first message. `queue`: more tasks wait behind this one, so the
 // agent is told what moves the queue on. No quotes or semicolons: the text also travels as a
 // command-line argument.
-const startMessage = (shownPath, queue = false) => `Herdr task: ${shownPath} - read this file and do the task it describes.` +
+// `planned`: the task has a plan the person approved (or is a part of one): its steps and checks are the brief.
+const startMessage = (shownPath, queue = false, planned = false) => `Herdr task: ${shownPath} - read this file and do the task it describes.` +
+  (planned ? " Its plan is approved: follow its steps, and before you finish go through its list of checks that show it is done." : "") +
   (queue ? " It is one of a queue: the next task starts only after you set column: review in the header of this file, " +
     "so do that only when this task is completely finished. If you need an answer from the person first, ask and leave the column as it is." : "");
+
+// ---------- the plan before the work: Refine ----------
+
+// What a planning agent follows: mods/board/refine.md (the four sections, questions, subtasks).
+const refineGuide = () => shownPath(`${appHome()}/mods/board/refine.md`);
+
+// The first message of a planning agent. Its own prefix ("Herdr refine:", not "Herdr task:"), so
+// agents' standing rules for board tasks (set column: doing…) and the board's own search for a
+// task's conversation don't take it for the work itself. No quotes or semicolons (a command-line argument).
+const refineMessage = (path, id) => `Herdr refine: ${path} - prepare this task, do not do it yet. Its id is ${id}. ` +
+  `Read ${refineGuide()} and follow it: turn the task into a plan in its file, ask what you need to know, ` +
+  "then wait for the person to approve the plan.";
+
+// The person's answer about a plan, typed into the planning agent's session.
+const replyMessage = (path, text) => `The person answers about the plan of ${path}: ${text} ` +
+  "(Update the plan in the task file as the refine instructions say, then set refine: ready again.)";
+
+// A task whose plan is being made or waits for the person: in To do, nobody works on it yet,
+// "refine: working" or "ready". Approved plans and tasks already started aren't.
+const inPlanning = (task) => task?.column === "todo" && !task.agent && (task.refine === "working" || task.refine === "ready");
+
+// The terminal making that plan ("" when none).
+const planningAgent = (task) => (inPlanning(task) ? oneLine(task.planner) : "");
+
+// Its plan is approved, or it's a part of one (subtasks come out of an approved plan).
+const planned = (task) => task?.refine === "approved" || Boolean(task?.parent);
+
+// The plan's last section (refine.md): questions for the person and what only they can give.
+const NEEDS_RE = /^(#{1,6})[ \t]+(?:Needs from you|What I need from you|Що потрібно від мене|Що треба від мене)(?=[\s(:—-]|$)[^\n]*$/im;
+const NOTHING_RE = /^(?:nothing|none|no|n\/a|—|–|-|нічого|немає|нема|ні)\.?$/i;
+
+// The open questions of a plan: the "- [ ] …" lines under "Needs from you" (ticked ones are answered),
+// and plain "- …" lines there, except "- Nothing" / "- Нічого". Sub-items (indented) don't count.
+function planQuestions(description) {
+  const text = cleanText(description);
+  const m = NEEDS_RE.exec(text);
+  if (!m) return [];
+  const level = m[1].length;
+  const out = [];
+  for (const line of text.slice(m.index + m[0].length).split("\n").slice(1)) {
+    const h = HEADING_RE.exec(line);
+    if (h && h[1].length <= level) break;
+    const item = /^ ?(?:[-*+]|\d+[.)])[ \t]+(?:\[([ xX])\][ \t]*)?(.*)$/.exec(line);
+    if (!item || item[1] === "x" || item[1] === "X") continue;
+    const q = oneLine(item[2]);
+    if (q && !NOTHING_RE.test(q.replace(/[*_`]/g, ""))) out.push(q.replace(/\*\*(.+?)\*\*/g, "$1"));
+  }
+  return out;
+}
+
+// What a card shows from a task's texts alone: worked out once per text, not on every draw (Herdr stops
+// a draw after 50 ms, and these regexes over every card's description and progress took ~19 of them).
+// Keyed by the task's id (its objects are new after every read of the folder); worked out again when its texts change.
+const DERIVED = new Map();
+function derived(task) {
+  const d = DERIVED.get(task.id);
+  if (d && d.description === task.description && d.progress === task.progress) return d;
+  const progress = task.progress ?? "";
+  const next = {
+    description: task.description,
+    progress: task.progress,
+    preview: previewOf(task.description),
+    lastProgress: oneLine(progress.split("\n").filter((l) => l.trim()).pop() ?? "")
+      .replace(/^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/, "").replace(/^#+\s+/, ""),
+    result: resultOf(progress),
+    count: checkCount(progress),
+    questions: planQuestions(task.description),
+  };
+  if (DERIVED.size > 2000) DERIVED.clear(); // ids of deleted tasks don't pile up
+  DERIVED.set(task.id, next);
+  return next;
+}
+
+// A card's one-line preview: the description without its headings; for a plan only its Goal.
+const GOAL_RE = /^(#{1,6})[ \t]+(?:Goal|Мета)(?=[\s(:—-]|$)[^\n]*$/im;
+function previewOf(description) {
+  let text = cleanText(description);
+  const m = GOAL_RE.exec(text);
+  if (m) {
+    const lines = [];
+    for (const line of text.slice(m.index + m[0].length).split("\n").slice(1)) {
+      const h = HEADING_RE.exec(line);
+      if (h && h[1].length <= m[1].length) break;
+      lines.push(line);
+    }
+    if (lines.join("").trim()) text = lines.join("\n");
+  }
+  return oneLine(text.replace(/^[ \t]*#{1,6}[ \t]+[^\n]*$/gm, ""));
+}
 
 // A task someone already worked on: the new agent goes on from where the last one stopped.
 const continueMessage = (shownPath, queue = false) => `Herdr task: ${shownPath} - continue this task. ` +
@@ -766,6 +884,8 @@ async function holdingAgents(except = null) {
       if (text == null) continue;
       const task = parseTask(id, text);
       if (task.column === "doing" && task.agent) held.add(task.agent);
+      // Making a plan right now: a new task waits until that's done.
+      if (task.refine === "working" && planningAgent(task)) held.add(task.planner);
     }
   } catch {}
   return held;
@@ -806,7 +926,9 @@ async function handOver(file, id, a, create = null, queue = false, cont = false)
   // Now only when it's free and has nothing of the board unfinished: a task in progress with it
   // comes first (it may have stopped with a question), and so does the queue behind that task.
   const now = isFree(a) && !(await holdingAgents(id)).has(a.address);
+  let plan = false;
   const ok = await writeTask(file, id, (t) => {
+    plan = planned(t);
     t.queued = now ? "" : a.address;
     t.queuedAt = now ? 0 : Date.now();
     t.column = now ? "doing" : "todo";
@@ -820,7 +942,7 @@ async function handOver(file, id, a, create = null, queue = false, cont = false)
   if (!ok) return "failed";
   if (!now) return "queued";
   try {
-    if ((await hc(["send", a.address, (cont ? continueMessage : startMessage)(shownPath(file), queue)])).code === 0) return "sent";
+    if ((await hc(["send", a.address, cont ? continueMessage(shownPath(file), queue) : startMessage(shownPath(file), queue, plan)])).code === 0) return "sent";
   } catch {}
   return "unsent";
 }
@@ -1035,6 +1157,8 @@ export default class Board extends View {
     this.sentTo = new Map(); // agent address -> when this copy last sent it a queued task
     this.dispatching = false;
     this.picked = []; // To do tasks ticked for a run, in the order ticked ("Queue 1", "Queue 2"…)
+    this.archivedKids = new Map(); // task id -> how many of its subtasks are in board/archive
+    this.archiveCache = new Map(); // archived file name -> its parent's id ("" for none)
     this.heldSeen = new Map(); // task id -> the stop this copy already said "queue waits" about
     this.minute = Math.floor(Date.now() / 60000);
     if (!checking()) {
@@ -1081,6 +1205,14 @@ export default class Board extends View {
     // Grows with the text instead of scrolling inside itself: the opened task scrolls as a whole.
     this.descInput.set_auto_grow(10, 1000);
     this.descFocused = false;
+    // A plan (a refined task's description) reads as formatted text; the field shows after "Edit".
+    this.descEditing = false;
+    // The person's answer to a plan's questions, typed into the planning agent's session.
+    this.replyInput = InputState.new({ placeholder: "Answer its questions or ask for changes… Enter sends it to the agent" });
+    this.replyInput.on("submit", (_e, cx) => {
+      const task = this.tasks.find((x) => x.id === this.open);
+      if (task) this.sendReply(task, cx);
+    });
     this.descInput.on("focus", (_e, cx) => { this.descFocused = true; cx.notify(); });
     this.descInput.on("blur", (_e, cx) => { this.descFocused = false; this.saveDetail(cx); cx.notify(); });
 
@@ -1154,7 +1286,8 @@ export default class Board extends View {
     const text = await readTextFile(this.path(id));
     if (text == null) return;
     const task = parseTask(id, text);
-    if (!always && task.column !== "todo") return;
+    // A plan being made: its agent has the path too.
+    if (!always && (task.column !== "todo" || inPlanning(task))) return;
     const to = fileNameOf(task);
     if (to === from || (await readTextFile(`${this.tasksDir}/${to}`)) != null) return;
     await writeTextFile(`${this.tasksDir}/${to}`, text, null);
@@ -1231,7 +1364,39 @@ export default class Board extends View {
     }
     let regText = null;
     try { regText = await readTextFile(this.projectsFile); } catch {}
-    return this.adopt(raw, files, regText, byId);
+    const archived = await this.scanArchive();
+    return this.adopt(raw, files, regText, byId) || archived;
+  }
+
+  // Archived subtasks still count for their task ("3 of 5 subtasks"): how many each task has in
+  // board/archive. Each archived file is read once (archived tasks don't change).
+  // Returns whether the counts changed.
+  async scanArchive() {
+    const dir = `${this.dir}/archive`;
+    let names = [];
+    try {
+      if (await fs.exists(dir)) names = (await fs.readdir(dir)).map((n) => String(n).split(/[\\/]/).pop());
+    } catch { return false; }
+    const cache = this.archiveCache ?? new Map();
+    const next = new Map();
+    for (const name of names) {
+      const id = idOf(name);
+      if (!id) continue;
+      let parent = cache.get(name);
+      if (parent === undefined) {
+        let text = null;
+        try { text = await readTextFile(`${dir}/${name}`); } catch {}
+        parent = text == null ? "" : parseTask(id, text).parent;
+      }
+      next.set(name, parent);
+    }
+    this.archiveCache = next;
+    const counts = new Map();
+    for (const p of next.values()) if (p) counts.set(p, (counts.get(p) ?? 0) + 1);
+    const before = this.archivedKids ?? new Map();
+    const changed = counts.size !== before.size || [...counts].some(([k, v]) => before.get(k) !== v);
+    this.archivedKids = counts;
+    return changed;
   }
 
   // What one watch batch changed, reading only what it names: a task file, projects.json, and
@@ -1246,6 +1411,8 @@ export default class Board extends View {
     let all = !this.loaded || this.broken != null || !paths.length;
     let list = false;
     let registry = false;
+    let archive = false;
+    const archiveKey = `${root}/archive`;
     const names = new Set();
     for (const p of paths) {
       if (all) break;
@@ -1256,9 +1423,11 @@ export default class Board extends View {
       else if (k.startsWith(`${tasksKey}/`) && !k.slice(tasksKey.length + 1).includes("/")) {
         names.add(String(p).replace(/\\/g, "/").replace(/\/+$/, "").split("/").pop());
       }
-      // Anything else under board/ (the archive, a review): not on the board.
+      else if (k === archiveKey || k.startsWith(`${archiveKey}/`)) archive = true; // only its subtask counts show
+      // Anything else under board/ (a review, backups): not on the board.
     }
     if (all) return this.reload();
+    const archived = archive ? await this.scanArchive() : false;
     // The folder is named with every file that came, went or was saved (Windows reports it
     // beside them): its list is read only when the batch names no file in it.
     if (list && !names.size) {
@@ -1281,7 +1450,7 @@ export default class Board extends View {
       try { text = await readTextFile(`${this.tasksDir}/${name}`); } catch { continue; }
       read.push([name, id, text]);
     }
-    if (!read.length && !registry) return false;
+    if (!read.length && !registry) return archived;
     let regText = this.registryRaw;
     if (registry) {
       regText = null;
@@ -1302,7 +1471,7 @@ export default class Board extends View {
         raw.set(id, text);
       }
     }
-    return this.adopt(raw, files, regText);
+    return this.adopt(raw, files, regText) || archived;
   }
 
   // Shows what was read: the task texts and file names by id, projects.json's text (and the
@@ -1310,6 +1479,10 @@ export default class Board extends View {
   adopt(raw, files, regText, parsed = null) {
     const tasks = [...raw].map(([id, text]) => parsed?.get(id) ?? parseTask(id, text));
     tasks.sort((a, b) => a.created - b.created || a.id.localeCompare(b.id));
+    // A subtask whose "parent:" holds its task's `created` number instead of its id (an agent's slip): still its part.
+    const ids = new Set(tasks.map((t) => t.id));
+    const byCreated = new Map(tasks.map((t) => [String(t.created), t.id]));
+    for (const t of tasks) if (t.parent && !ids.has(t.parent) && byCreated.has(t.parent)) t.parent = byCreated.get(t.parent);
     const changed = !this.loaded || this.broken != null || raw.size !== this.raw.size || regText !== this.registryRaw ||
       [...raw].some(([k, v]) => this.raw.get(k) !== v) || [...files].some(([k, v]) => this.files.get(k) !== v);
     this.registryRaw = regText;
@@ -1334,7 +1507,8 @@ export default class Board extends View {
   publishLinks() {
     const links = {};
     for (const t of this.tasks) {
-      if (t.agent && t.column !== "done" && !links[t.agent]) links[t.agent] = { id: t.id, title: t.title };
+      const who = t.agent || planningAgent(t);
+      if (who && t.column !== "done" && !links[who]) links[who] = { id: t.id, title: t.title };
     }
     if (JSON.stringify(links) !== JSON.stringify(shared(LINKS) ?? {})) setShared(LINKS, links);
     // The tab bar's Review count.
@@ -1358,23 +1532,25 @@ export default class Board extends View {
     const paneOf = new Map();
     for (const p of panes()) if (p.terminal && !paneOf.has(p.terminal)) paneOf.set(p.terminal, p);
     for (const task of this.tasks) {
-      if (!task.agent) continue;
-      const a = live.get(task.agent);
-      const pane = paneOf.get(task.agent) ?? null;
+      // Its agent; for a task in To do whose plan is being made, the agent making it.
+      const address = task.agent || planningAgent(task);
+      if (!address) continue;
+      const a = live.get(address);
+      const pane = paneOf.get(address) ?? null;
       if (!a) {
-        const status = alive.has(task.agent) ? "exited" : "gone";
+        const status = alive.has(address) ? "exited" : "gone";
         // Just started: its shell runs, the agent hasn't said anything yet.
         if (status === "exited" && task.started && Date.now() - task.started < 90000) {
-          out.set(task.id, { address: task.agent, kind: "working", status: "starting", since: task.started, program: null, pane, pending: true });
+          out.set(task.id, { address, kind: "working", status: "starting", since: task.started, program: null, pane, pending: true });
           continue;
         }
-        out.set(task.id, { address: task.agent, kind: "gone", status, since: null, program: null, pane });
+        out.set(task.id, { address, kind: "gone", status, since: null, program: null, pane });
         continue;
       }
       const tab = tabs.get(a.tab);
       // Just handed to an agent that was free (its "done" is from the turn before): not started yet,
       // which isn't "stopped". Up to 2 minutes, until its tab changes state after the hand-over.
-      const pending = Boolean(task.started) && task.column === "doing" && !["working", "blocked"].includes(a.status) &&
+      const pending = Boolean(task.started) && (task.column === "doing" || !task.agent) && !["working", "blocked"].includes(a.status) &&
         (tab?.changed_at ?? 0) < task.started && Date.now() - task.started < 120000;
       const kind = a.status === "blocked" ? "you" : a.status === "working" || pending ? "working" : "check";
       const since = pending ? task.started : a.status === "working" ? tab?.working_since ?? null : tab?.changed_at ?? null;
@@ -1387,6 +1563,8 @@ export default class Board extends View {
   // How a card shows: "you" / "review" / "check" / "working" / "gone" for tasks still open, else null.
   kindOf(task, states) {
     if (task.column === "done") return null;
+    const plan = this.planKind(task, states);
+    if (plan !== undefined) return plan;
     const s = states.get(task.id);
     // In Review the person is next, whatever the agent does (or with no agent at all).
     if (task.column === "review") {
@@ -1400,6 +1578,20 @@ export default class Board extends View {
     // An agent that ended its turn on a task nobody started isn't a result to check.
     if (s.kind === "check" && task.column !== "doing") return null;
     return s.kind;
+  }
+
+  // A task whose plan is being made (inPlanning): "working" while its planner works, "you" when the
+  // planner waits for the person (blocked, or the plan has open questions), "plan" when the plan waits
+  // to be approved (also when the planner is gone or stopped without saying it's ready).
+  // Undefined for every other task.
+  planKind(task, states) {
+    if (!inPlanning(task)) return undefined;
+    const s = states.get(task.id);
+    if (s?.kind === "you" || s?.kind === "working") return s.kind;
+    // Just started: its terminal isn't known yet (the board writes it a moment later).
+    if (!s && task.refine === "working" && !task.planner && Date.now() - (task.started || 0) < 90000) return "working";
+    if (s && s.kind !== "gone" && derived(task).questions.length) return "you";
+    return "plan";
   }
 
   // Cards follow their agents: In progress -> Review when the agent ends its turn (Herdr's
@@ -1516,7 +1708,9 @@ export default class Board extends View {
     const now = Date.now();
     let pick = null;
     for (const address of new Set(queued.map((t) => t.queued))) {
-      const free = isFree(live.get(address)) && !this.tasks.some((t) => t.column === "doing" && t.agent === address);
+      // Free: its turn ended, no board task in progress with it, no plan it's making now.
+      const free = isFree(live.get(address)) && !this.tasks.some((t) => (t.column === "doing" && t.agent === address) ||
+        (t.refine === "working" && planningAgent(t) === address));
       if (!free) { this.freeSince.delete(address); continue; }
       if (!this.freeSince.has(address)) this.freeSince.set(address, now);
       if (now - this.freeSince.get(address) < 3000 || now - (this.sentTo.get(address) ?? 0) < 15000) continue;
@@ -1531,7 +1725,8 @@ export default class Board extends View {
       try {
         // The files as they are now: another open board may have just sent one.
         await this.reload();
-        if (this.tasks.some((t) => t.column === "doing" && t.agent === pick.address)) return;
+        if (this.tasks.some((t) => (t.column === "doing" && t.agent === pick.address) ||
+          (t.refine === "working" && planningAgent(t) === pick.address))) return;
         const next = this.tasks.filter((t) => t.column === "todo" && t.queued === pick.address)
           .sort((a, b) => (a.queuedAt || a.created) - (b.queuedAt || b.created))[0];
         // It may have quit while the files were read.
@@ -1547,7 +1742,7 @@ export default class Board extends View {
         });
         if (!claimed) return;
         let sent = false;
-        const message = (workedOn(next) ? continueMessage : startMessage)(shownPath(file), true);
+        const message = workedOn(next) ? continueMessage(shownPath(file), true) : startMessage(shownPath(file), true, planned(next));
         try { sent = (await hc(["send", pick.address, message])).code === 0; } catch {}
         if (sent) {
           notify({ title: `Sent to ${agentLabel(pick)} (${pick.address})`, body: next.title, level: "info", timeout: 4000 });
@@ -1710,7 +1905,7 @@ export default class Board extends View {
 
   // Shows the agent's terminal (its space and tab), keeping the board open beside it.
   goToAgent(task, cx) {
-    const address = task.agent;
+    const address = task.agent || planningAgent(task);
     if (!address) return;
     const pane = panes().find((p) => p.terminal === address);
     if (pane) {
@@ -1770,17 +1965,25 @@ export default class Board extends View {
 
   // The cards in the order they show: column by column, top to bottom.
   ordered(states) {
-    return COLUMN_IDS.flatMap((c) => this.sorted(this.shownTasks().filter((t) => t.column === c), states));
+    return COLUMN_IDS.flatMap((c) => this.columnTasks(c, states));
+  }
+
+  // A column's shown tasks in their order: sorted once per draw (the header, NEXT MOVE and the column share it).
+  columnTasks(column, states) {
+    return this.memo(`sorted:${column}`, () => this.sorted(this.shownTasks().filter((t) => t.column === column), states));
   }
 
   // Within a column: what needs the person first, then results to check, then the rest.
   // To do: the newest task on top (the person wants new tasks at the top of the list);
   // other columns keep the oldest first.
   sorted(list, states) {
-    const rank = { you: 0, lost: 1, check: 2, review: 2, working: 3 };
+    const rank = { you: 0, lost: 1, check: 2, review: 2, plan: 2, working: 3 };
+    // Each task's rank and group once, not on every comparison.
+    const ranks = new Map(list.map((x) => [x, rank[this.kindOf(x, states)] ?? 4]));
+    const heads = new Map(list.map((x) => [x, this.groupHead(x)]));
     return list.slice().sort((a, b) => {
-      const ka = rank[this.kindOf(a, states)] ?? 4;
-      const kb = rank[this.kindOf(b, states)] ?? 4;
+      const ka = ranks.get(a);
+      const kb = ranks.get(b);
       if (ka !== kb) return ka - kb;
       // Waiting the longest first.
       if (ka === 0) return (states.get(a.id)?.since ?? 0) - (states.get(b.id)?.since ?? 0);
@@ -1789,10 +1992,44 @@ export default class Board extends View {
         // the newest first within each.
         if (Boolean(a.queued) !== Boolean(b.queued)) return a.queued ? -1 : 1;
         if (a.queued) return a.queued.localeCompare(b.queued) || (a.queuedAt || a.created) - (b.queuedAt || b.created) || a.id.localeCompare(b.id);
-        return PRIORITY_RANK[priorityOf(a)] - PRIORITY_RANK[priorityOf(b)] || b.created - a.created || b.id.localeCompare(a.id);
+        // A task and its subtasks stay together: the task where it belongs, its parts right under it in their order.
+        const ha = heads.get(a);
+        const hb = heads.get(b);
+        if (ha !== hb) return PRIORITY_RANK[priorityOf(ha)] - PRIORITY_RANK[priorityOf(hb)] || hb.created - ha.created || hb.id.localeCompare(ha.id);
+        if (a === ha || b === hb) return a === ha ? -1 : 1;
+        return a.created - b.created || a.id.localeCompare(b.id);
       }
       return 0;
     });
+  }
+
+  // The task a To do card sorts with: its parent when that waits in To do too, else itself.
+  groupHead(task) {
+    if (!task.parent) return task;
+    const parent = this.byId().get(task.parent);
+    return parent && parent.column === "todo" && !parent.queued && !parent.parent ? parent : task;
+  }
+
+  byId() {
+    return this.memo("by-id", () => new Map(this.tasks.map((t) => [t.id, t])));
+  }
+
+  // Each task's subtasks on the board, in their order (by `created`): parent id -> [tasks].
+  kids() {
+    return this.memo("kids", () => {
+      const out = new Map();
+      for (const t of this.tasks) if (t.parent) out.set(t.parent, [...(out.get(t.parent) ?? []), t]);
+      for (const list of out.values()) list.sort((a, b) => a.created - b.created || a.id.localeCompare(b.id));
+      return out;
+    });
+  }
+
+  // "3 of 5 subtasks": done ones (archived ones count as done) out of all.
+  subtaskCount(task) {
+    const list = this.kids().get(task.id) ?? [];
+    const archived = (this.archivedKids?.get(task.id) ?? 0) + (this.archivedKids?.get(String(task.created)) ?? 0);
+    const by = (c) => list.filter((x) => x.column === c).length;
+    return { done: by("done") + archived, total: list.length + archived, review: by("review"), doing: by("doing"), todo: by("todo") };
   }
 
   // j/k: the next or previous card (in Focus: the next one that needs the person).
@@ -2120,7 +2357,9 @@ export default class Board extends View {
   // knows where the project lives: `target`, else null) or an agent already running (the same
   // session); for a new session, its model and effort. `more`: the tasks that follow `task` in a
   // run; the chosen agent gets them one by one.
-  openStartMenu(task, target, more = [], cont = workedOn(task)) {
+  // `refine`: the agent only makes a plan (Refine…). `planner`: the terminal that made the task's plan,
+  // offered first (the same session knows the plan best).
+  openStartMenu(task, target, more = [], cont = workedOn(task), { refine = false, planner = null } = {}) {
     const space = target?.space ?? null;
     const machine = space?.machine ?? null;
     openOverlay({
@@ -2150,6 +2389,8 @@ export default class Board extends View {
           session: task.session ?? "",
           created: task.created ?? 0,
           started: task.started ?? 0,
+          refine: Boolean(refine),
+          planner: planner ?? (task.refine && task.column === "todo" ? task.planner || null : null),
         },
       },
     });
@@ -2163,8 +2404,9 @@ export default class Board extends View {
     this.holding = new Set(); // agents with a board task in progress: a new task waits behind it
     // Who gets the task: { kind: "new", key } | { kind: "running", address }. Null: the usual one (currentWho).
     this.who = null;
-    // What each agent was started with last time: the window opens on it.
-    const last = shared(LAST_START) ?? {};
+    // What each agent was started with last time: the window opens on it. Planning has its own memory
+    // (a plan may be made with another model than the work).
+    const last = (m.refine ? shared(LAST_REFINE) : null) ?? shared(LAST_START) ?? {};
     const old = shared(LAST_MODEL) ?? {};
     this.lastAgent = typeof last.agent === "string" ? last.agent : null;
     this.picks = {};
@@ -2228,6 +2470,34 @@ export default class Board extends View {
       // A run: the rest wait behind the first, in the order they were picked.
       const queued = more.length && outcome !== "failed" && outcome !== "quit" ? await queueBehind(more, a.address) : 0;
       notify(more.length ? runNotice(outcome, a, file, queued, more.length) : handedNotice(outcome, a, file, false, Boolean(m.cont)));
+      closeOverlay(overlay);
+    });
+  }
+
+  // A free running agent picked to make the plan: the task stays in To do, the agent gets the refine message.
+  giveRefine(a, cx) {
+    if (this.starting) return;
+    const m = props().startMenu;
+    const overlay = props().overlay;
+    this.starting = `Sending to ${agentLabel(a)}…`;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const file = await taskFile(m.id, m.file);
+      const message = refineMessage(shownPath(file), m.id);
+      const quit = quitAddresses().has(a.address);
+      const ok = !quit && await writeTask(file, m.id, (t) => {
+        if (t.column !== "todo" || t.queued || t.agent) return false;
+        t.refine = "working";
+        t.planner = a.address;
+        t.started = Date.now();
+      });
+      let sent = false;
+      if (ok) try { sent = (await hc(["send", a.address, message])).code === 0; } catch {}
+      const who = `${agentLabel(a)} (${a.address})`;
+      notify(quit ? handedNotice("quit", a, file)
+        : !ok ? { title: "Couldn't hand the task over", body: "It isn't waiting in To do any more (started, queued or deleted).", level: "warning", timeout: 6000 }
+          : sent ? { title: `${who} makes the plan`, body: "The task stays in To do. Its card shows the plan's questions, then Approve.", level: "success", timeout: 5000 }
+            : { title: `${who} didn't get it`, body: `Paste this to it: ${message}`, level: "warning", timeout: 20000 });
       closeOverlay(overlay);
     });
   }
@@ -2433,7 +2703,12 @@ export default class Board extends View {
 
   runningAgents() {
     const m = props().startMenu;
-    return agentChoices(m.space, m.project, m.registry);
+    let list = agentChoices(m.space, m.project, m.registry);
+    // A plan is made now: only agents that are free (no board task in progress, no other plan).
+    if (m.refine) list = list.filter((a) => isFree(a) && !this.holding?.has(a.address));
+    // The session that made the plan comes first.
+    if (m.planner) list = [...list.filter((a) => a.address === m.planner), ...list.filter((a) => a.address !== m.planner)];
+    return list;
   }
 
   // Who gets the task: what the person clicked; else a new session with the agent used last time
@@ -2446,7 +2721,8 @@ export default class Board extends View {
   }
 
   currentWho() {
-    const installed = props().startMenu.canStart ? this.installedAgents() : [];
+    const m = props().startMenu;
+    const installed = m.canStart ? this.installedAgents() : [];
     const running = this.runningAgents();
     const w = this.who;
     const conv = this.resumable();
@@ -2454,6 +2730,9 @@ export default class Board extends View {
     if (w?.kind === "running" && running.some((a) => a.address === w.address)) return w;
     // Continue: its own conversation first, when it's still there.
     if (conv && (!w || w.kind === "resume")) return { kind: "resume", key: conv.agent };
+    // The session that made the plan, when it's free: it knows the plan and the answers best.
+    const planner = m.planner && !w ? running.find((a) => a.address === m.planner && isFree(a) && !this.holding?.has(a.address)) : null;
+    if (planner) return { kind: "running", address: planner.address };
     const usual = installed.find((a) => a.key === this.lastAgent) ?? installed[0];
     if (usual) return { kind: "new", key: usual.key };
     return running[0] ? { kind: "running", address: running[0].address } : null;
@@ -2572,10 +2851,11 @@ export default class Board extends View {
   go(cx) {
     const c = this.choice();
     if (!c || this.starting) return;
-    if (c.running) return this.giveTo(c.running, cx);
+    const m = props().startMenu;
+    if (c.running) return m.refine ? this.giveRefine(c.running, cx) : this.giveTo(c.running, cx);
     const key = c.agent.key;
     if (MODEL_AGENTS.has(key)) this.picks[key] = { model: c.model?.id ?? null, effort: c.effort ?? null };
-    setShared(LAST_START, { agent: key, picks: this.picks });
+    setShared(m.refine ? LAST_REFINE : LAST_START, { agent: key, picks: this.picks });
     this.startWith(c.agent, c.model, c.effort, cx, c.resume);
   }
 
@@ -2583,11 +2863,13 @@ export default class Board extends View {
   // task, and moves the task to In progress. `model`: an entry of the agent's list, `effort`: a
   // level's name; null for either: as the agent is set up.
   // `resume`: its earlier conversation (findConversation): reopened instead of a new one.
+  // Refine (props.startMenu.refine): the new session only makes the plan; the task stays in To do
+  // with "refine: working" and "planner: <its terminal>".
   startWith(agent, model, effort, cx, resume = null) {
     if (this.starting) return;
-    this.starting = `${resume ? "Resuming" : "Starting"} ${choiceText(agent.name, model, effort)}…`;
-    cx.notify();
     const m = props().startMenu;
+    this.starting = `${resume ? "Resuming" : "Starting"} ${choiceText(agent.name, model, effort)}${m.refine ? " to make the plan" : ""}…`;
+    cx.notify();
     const overlay = props().overlay;
     cx.spawn(async (cx) => {
       // The file as it's named now (a title edited a moment ago may have renamed it).
@@ -2598,12 +2880,25 @@ export default class Board extends View {
         if (name) file = `${dir}/${name}`;
       } catch {}
       // In progress first: from then on the file keeps the name the agent is given.
+      // Refine: it stays in To do (planned while its file may still be renamed: the agent is told its path now).
+      let plan = false;
       for (let attempt = 0; attempt < 3; attempt++) {
         const text = await readTextFile(file);
         if (text == null) break;
         const task = parseTask(m.id, text);
-        if (task.column === "doing" && !m.cont) break;
-        task.column = "doing";
+        plan = planned(task);
+        if (m.refine) {
+          if (task.column !== "todo" || task.agent || task.queued) {
+            notify({ title: "Not planned", body: "The task isn't waiting in To do any more (started or queued meanwhile).", level: "warning", timeout: 6000 });
+            closeOverlay(overlay);
+            return;
+          }
+          task.refine = "working";
+          task.planner = "";
+        } else {
+          if (task.column === "doing" && !m.cont) break;
+          task.column = "doing";
+        }
         // From now: a gone agent named in it isn't "lost" while the new one starts.
         task.started = Date.now();
         try {
@@ -2611,10 +2906,13 @@ export default class Board extends View {
           break;
         } catch {}
       }
-      const tab = m.title.length > 30 ? `${m.title.slice(0, 30)}…` : m.title;
+      const name = m.refine ? `Plan · ${m.title}` : m.title;
+      const tab = name.length > 30 ? `${name.slice(0, 30)}…` : name;
       // A run: the tasks after this one go into the new session's queue.
-      const more = m.more ?? [];
-      const message = (resume ? resumeMessage : m.cont ? continueMessage : startMessage)(shownPath(file), more.length > 0);
+      const more = m.refine ? [] : m.more ?? [];
+      const message = m.refine ? refineMessage(shownPath(file), m.id)
+        : resume ? resumeMessage(shownPath(file), more.length > 0)
+          : m.cont ? continueMessage(shownPath(file), more.length > 0) : startMessage(shownPath(file), more.length > 0, plan);
       const direct = TASK_AS_ARGUMENT.has(agent.key);
       const extra = direct ? { task: message } : {};
       const before = new Set(panes().map((p) => p.terminal).filter(Boolean));
@@ -2634,8 +2932,14 @@ export default class Board extends View {
           const text = await readTextFile(file);
           if (text == null) break;
           const task = parseTask(m.id, text);
-          setAgent(task, terminal);
-          task.session = resume ? `${resume.agent}:${resume.session}` : sid ? `claude:${sid}` : "";
+          if (m.refine) {
+            // The planner: the card shows how the plan goes, and Start offers this session later.
+            if (!inPlanning(task)) break;
+            task.planner = terminal;
+          } else {
+            setAgent(task, terminal);
+            task.session = resume ? `${resume.agent}:${resume.session}` : sid ? `claude:${sid}` : "";
+          }
           task.started = Date.now();
           try {
             await writeTextFile(file, serializeTask(task), text);
@@ -2688,7 +2992,7 @@ export default class Board extends View {
         .child(h_flex().gap(9).items_center()
           .child(svg("mods/workspace-chrome/spinner.svg").size(15).flex_none().text_color(t.working).spin(900))
           .child(div().font_medium().text_color(t.foreground).child(this.starting)))
-        .child(div().text_size(11.5).text_color(t.dim).child("The task is sent as soon as it's ready."));
+        .child(div().text_size(11.5).text_color(t.dim).child(m.refine ? "It gets the task as soon as it's ready, to make a plan." : "The task is sent as soon as it's ready."));
     }
     const c = this.choice();
     const who = c?.who ?? null;
@@ -2734,14 +3038,17 @@ export default class Board extends View {
       const now = isFree(a) && !holding;
       const color = now ? t.done : a.status === "blocked" ? t.blocked : t.working;
       const task = links[a.address]?.title;
+      // The session that made this task's plan.
+      const made = a.address === m.planner;
       return row(`give-${a.address}`, on, 42, (cx) => this.setWho({ kind: "running", address: a.address }, cx))
         .child(agentIcon(a.program, 14, t.foreground))
         .child(v_flex().flex_1().min_w(0)
           .child(h_flex().gap(6).items_center()
             .child(div().flex_1().min_w(0).truncate().child(agentLabel(a, names)))
-            .child(div().flex_none().text_size(11).text_color(color).child(handHint(a, holding))))
-          .child(div().w_full().truncate().text_size(11).text_color(t.dim)
-            .child([a.program?.name, a.address, a.space_name, task ? `on “${task}”` : null].filter(Boolean).join(" · "))))
+            .child(div().flex_none().text_size(11).text_color(color).child(m.refine ? "plans now" : handHint(a, holding))))
+          .child(div().w_full().truncate().text_size(11).text_color(made ? t.accent : t.dim)
+            .child([made ? "made its plan" : null, a.program?.name, a.address, a.space_name, task && !made ? `on “${task}”` : null]
+              .filter(Boolean).join(" · "))))
         .when(on, (el) => el.child(check()));
     });
     // Continue: its earlier conversation, resumed (Claude Code, Codex), when it's still there.
@@ -2773,9 +3080,10 @@ export default class Board extends View {
         .when(!m.canStart, (el) => el
           .child(heading("New session"))
           .child(note(project ? `It needs a folder for "${m.project}": set it with + Project.` : "It needs a project: give the task one.")))
-        .child(heading(project ? `Running agents of ${project} · the same session` : "Running agents · the same session"))
+        .child(heading((project ? `Running agents of ${project}` : "Running agents") + (m.refine ? " · free ones, the same session" : " · the same session")))
         .children(runRows)
-        .when(running.length === 0, (el) => el.child(note(project ? `No agent of ${project} runs now.` : "No agent runs now."))));
+        .when(running.length === 0, (el) => el.child(note((project ? `No agent of ${project} ${m.refine ? "is free" : "runs"} now.` : `No agent ${m.refine ? "is free" : "runs"} now.`) +
+          (m.refine ? " A busy one isn't offered: the plan is made now." : "")))));
 
     // ---- model ----
     const modelRows = [];
@@ -2785,7 +3093,8 @@ export default class Board extends View {
       const a = c.running;
       const holding = Boolean(this.holding?.has(a.address));
       modelRows.push(note("A running session keeps the model and effort it started with."));
-      modelRows.push(note(isFree(a) && !holding ? "It's free: it gets the task now, in its session."
+      if (m.refine) modelRows.push(note("It gets the task now, in its session, and only makes the plan: the task stays in To do."));
+      else modelRows.push(note(isFree(a) && !holding ? "It's free: it gets the task now, in its session."
         : holding ? "It has a task in progress: the board sends this one when that task is marked finished (goes to Review)."
           : "It's busy: the board sends the task when its turn ends."));
     } else if (c && !choosable) {
@@ -2865,7 +3174,10 @@ export default class Board extends View {
     // ---- what will start, and the button ----
     let summary = "Nothing to start with";
     let label = "Start";
-    if (c?.running) {
+    if (c?.running && m.refine) {
+      summary = `Plan with ${agentLabel(c.running, names)} (${c.running.address}) · the same session`;
+      label = "Refine";
+    } else if (c?.running) {
       const a = c.running;
       const now = isFree(a) && !this.holding?.has(a.address);
       summary = `${agentLabel(a, names)} (${a.address}) · the same session · ${now ? "gets it now" : "it goes into its queue"}`;
@@ -2878,6 +3190,10 @@ export default class Board extends View {
       summary = [m.create ? `New space for ${m.spaceName}` : `New tab in ${m.spaceName}`, c.agent.name,
         ...(choosable ? [c.model ? c.model.name : "default model", c.effort ? `${effortName(c.effort)} effort` : "default effort"] : [])]
         .join(" · ");
+      if (m.refine) {
+        summary = `Plan with: ${summary}`;
+        label = "Refine";
+      }
     }
     const button = (id, text, solid, action) => h_flex().id(id).h(30).px(14).gap(8).flex_none().items_center().rounded(7)
       .border_1().text_size(12.5).font_medium().cursor_pointer()
@@ -2895,13 +3211,18 @@ export default class Board extends View {
 
     const header = v_flex().w_full().flex_none().px(14).pt(12).pb(10).gap(3)
       .child(h_flex().w_full().gap(8).items_center()
-        .child(svg("mods/board/play.svg").size(13).flex_none().text_color(t.accent))
+        .child(svg(`mods/board/${m.refine ? "refine" : "play"}.svg`).size(13).flex_none().text_color(t.accent))
         .child(div().flex_none().text_size(14).font_semibold()
-          .child(m.cont ? (more.length ? `Continue task (+${more.length} queued)` : "Continue task") : more.length ? `Run ${more.length + 1} tasks` : "Start task"))
+          .child(m.refine ? "Refine task" : m.cont ? (more.length ? `Continue task (+${more.length} queued)` : "Continue task")
+            : more.length ? `Run ${more.length + 1} tasks` : "Start task"))
         .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.muted).child(m.title))
         .child(div().flex_none().text_size(11).text_color(t.dim).child("Esc")))
+      // Refine: what the agent does (and doesn't).
+      .when(Boolean(m.refine), (el) => el.child(div().w_full().whitespace_normal().text_size(11.5).text_color(t.dim)
+        .child("The agent only prepares it: rewrites the description into Goal, Steps, Done when and Needs from you, asks what it needs, " +
+          "and splits a big task into subtasks. It changes nothing in the project. You approve the plan, then Start.")))
       // Continue: someone worked on it before; whoever goes on reads its Progress.
-      .when(Boolean(m.cont), (el) => el.child(div().w_full().whitespace_normal().text_size(11.5).text_color(t.dim)
+      .when(Boolean(m.cont) && !m.refine, (el) => el.child(div().w_full().whitespace_normal().text_size(11.5).text_color(t.dim)
         .child(`${m.previous ? `${m.previous} worked on it before. ` : ""}Whoever you pick is told to read the task file and its Progress first, then go on.`)))
       // A run: what the chosen agent gets.
       .when(more.length > 0, (el) => el.child(div().w_full().whitespace_normal().text_size(11.5).text_color(t.accent)
@@ -2983,6 +3304,8 @@ export default class Board extends View {
     this.descInput.set_value(task.description);
     this.progressInput.set_value(task.progress);
     this.progressEditing = false;
+    this.descEditing = false;
+    this.replyInput?.set_value("");
     this.armed = null;
     this.notice = null;
     cx.notify();
@@ -2992,6 +3315,7 @@ export default class Board extends View {
     this.saveDetail(cx);
     if (this.newProject?.forTask) this.newProject = null;
     this.progressEditing = false;
+    this.descEditing = false;
     this.open = null;
     this.base = null;
     this.handle.focus();
@@ -3318,7 +3642,7 @@ export default class Board extends View {
 
   // A card state's color: waits for you, to review, works; null for the rest.
   kindColor(kind, t) {
-    return kind === "you" ? t.blocked : kind === "lost" ? lostColor(t) : kind === "review" || kind === "check" ? reviewColor(t) : kind === "working" ? t.working : null;
+    return kind === "you" ? t.blocked : kind === "lost" ? lostColor(t) : kind === "review" || kind === "check" || kind === "plan" ? reviewColor(t) : kind === "working" ? t.working : null;
   }
 
   // In progress with its agent gone: what happened, and the two ways on.
@@ -3589,17 +3913,266 @@ export default class Board extends View {
       .child("Archive?");
   }
 
+  // A solid button in a color: the move that's next for the person.
+  solidButton(id, icon, label, color, t, action, tip = null) {
+    return h_flex().id(id).h(26).px(9).gap(5).flex_none().items_center().rounded(6)
+      .bg(color).text_color(t.background).text_size(12).font_medium().cursor_pointer()
+      .hover((s) => s.opacity(0.88))
+      .when(Boolean(tip), (el) => el.tooltip(tip))
+      .on_click((_e, cx) => { cx.stop_propagation(); action(cx); })
+      .child(svg(`mods/board/${icon}.svg`).size(13))
+      .child(label);
+  }
+
+  // ---------- the plan before the work (Refine) ----------
+
+  // "Refine…": the start window, but the chosen agent only makes the plan.
+  openRefine(task, cx) {
+    if (this.open === task.id) this.saveDetail(cx);
+    this.sel = task.id;
+    this.openStartMenu(task, this.startTarget(task), [], false, { refine: true });
+  }
+
+  // Can a plan be made now: a place for a new session, or a free agent of the task's project.
+  refineOn(task) {
+    const key = oneLine(task.project).toLowerCase();
+    const target = this.memo(`target:${key}`, () => this.startTarget(task));
+    return Boolean(target) || this.memo(`free:${key}`, () => agentChoices(null, task.project, this.registry).some(isFree));
+  }
+
+  // "Refine…" (To do tasks nobody works on, not queued). `compact`: the card's icon, only while it has no plan.
+  refineButton(task, t, id, compact = false) {
+    if (task.column !== "todo" || task.queued || task.agent) return null;
+    if (compact && task.refine) return null;
+    const on = this.refineOn(task);
+    const tip = "An agent prepares the task before the work: Goal, Steps, Done when, Needs from you, its questions to you, " +
+      "and subtasks for a big task. It changes nothing in the project; you approve the plan, then Start.";
+    const why = !oneLine(task.project) ? "Give the task a project first"
+      : `No free agent of "${task.project}", and no open space or saved folder for it: set its folder with + Project`;
+    if (compact) return on ? this.iconButton(id, "refine", t, t.accent, (cx) => this.openRefine(task, cx), `Refine… ${tip}`) : null;
+    return h_flex().id(id).h(26).px(9).gap(5).flex_none().items_center().rounded(6).border_1().border_color(t.border).text_size(12)
+      .when(on, (el) => el.text_color(t.muted).cursor_pointer().tooltip(tip)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.openRefine(task, cx); }))
+      .when(!on, (el) => el.text_color(t.dim).tooltip(why))
+      .child(svg("mods/board/refine.svg").size(13))
+      .child(task.refine ? "Refine again…" : "Refine…");
+  }
+
+  approvePlan(task, cx) {
+    task.refine = "approved"; // at once on screen; the file follows
+    cx.notify();
+    this.act(cx, () => this.update(task.id, (t) => { if (t.refine) t.refine = "approved"; }));
+  }
+
+  // The person's answer about the plan, typed into the planning agent's session; the plan is "working" again.
+  sendReply(task, cx) {
+    const text = oneLine(this.replyInput.value());
+    if (!text) return;
+    const address = planningAgent(task);
+    const a = address ? liveAgents().find((x) => x.address === address) : null;
+    if (!a) {
+      return notify({ title: "The planning agent is gone", body: "Write your answers into the plan (Needs from you), then Refine again.", level: "warning", timeout: 7000 });
+    }
+    this.replyInput.set_value("");
+    const message = replyMessage(this.displayPath(task.id), text);
+    // At once on screen: "making a plan" until its turn ends (started: a free agent isn't "stopped" yet).
+    task.refine = "working";
+    task.started = Date.now();
+    cx.notify();
+    this.act(cx, async () => {
+      await this.update(task.id, (t) => {
+        if (!inPlanning(t)) return;
+        t.refine = "working";
+        t.started = task.started;
+      });
+      let sent = false;
+      try { sent = (await hc(["send", address, message])).code === 0; } catch {}
+      notify(sent ? { title: `Sent to ${agentLabel(a)} (${address})`, body: "It updates the plan.", level: "success", timeout: 3000 }
+        : { title: `${agentLabel(a)} didn't get it`, body: a.status === "blocked" ? "It waits for something in its terminal: open it first." : `Paste this to it: ${message}`, level: "warning", timeout: 15000 });
+    });
+  }
+
+  // A plan being made or waiting for the person, on a card or (full) in the opened task. `kind`: planKind.
+  planBox(task, kind, state, t, idp, full = false) {
+    const questions = derived(task).questions;
+    const blocked = state?.kind === "you";
+    const gone = !state || state.kind === "gone";
+    const unfinished = task.refine === "working" && kind === "plan";
+    const c = kind === "you" ? t.blocked : kind === "working" ? t.working : reviewColor(t);
+    const head = kind === "working" ? (state?.status === "starting" ? "STARTING THE PLANNER" : "MAKING A PLAN")
+      : blocked ? "PLANNING · IT WAITS FOR YOU"
+        : questions.length ? `PLAN · ${questions.length} QUESTION${questions.length === 1 ? "" : "S"} FOR YOU`
+          : unfinished ? "PLAN NOT FINISHED" : "PLAN READY";
+    const text = kind === "working" ? (full ? "The agent reads the task and the project and writes the plan into the description. Nothing changes in the project." : null)
+      : blocked ? (this.asks[state.address] || "It waits for something in its terminal: open it to see.")
+        : questions.length ? (full ? "Answer below (it goes to the agent, which updates the plan), or write the answers into the plan yourself." : null)
+          : unfinished ? (gone ? `The planning agent ${state?.status === "exited" ? "quit" : "is gone"} before it said the plan is ready. Read the description: approve it, or refine again.`
+            : "The agent stopped without saying the plan is ready. Read it: approve it, or answer the agent.")
+            : full ? "Read the plan below. Approve it, then Start; or tell the agent what to change." : null;
+    const shown = full ? questions : questions.slice(0, 3);
+    const open = (cx) => { this.sel = task.id; this.openDetail(task, cx); };
+    const approve = (cx) => this.approvePlan(task, cx);
+    const buttons = [];
+    if (blocked) buttons.push(this.agentButton(task, state, t, `${idp}-answer`));
+    else if (questions.length && !full) buttons.push(this.solidButton(`${idp}-answer`, "reply", "Answer", t.blocked, t, open, "Open the plan: its questions and the answer field"));
+    if (kind === "plan" || (full && kind === "you")) {
+      buttons.push(kind === "plan"
+        ? this.solidButton(`${idp}-approve`, "check", "Approve plan", reviewColor(t), t, approve, "The plan is good: Start with… runs it")
+        : this.pillButton(`${idp}-approve`, "check", "Approve anyway", t, approve));
+    }
+    if (!full && kind === "plan") buttons.push(this.pillButton(`${idp}-open`, "chevron-right", "Open plan", t, open));
+    return v_flex().w_full().gap(5).px(8).py(6).rounded(6).bg(c + "1a")
+      .child(h_flex().w_full().gap(6).items_center()
+        .when(kind === "working", (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
+        .when(blocked, (el) => el.child(div().size(7).flex_none().rounded(4).bg(t.blocked).loop("opacity", { from: 0.35, to: 1, period: 1200 })))
+        .child(div().flex_none().text_size(10).font_semibold().text_color(c).child(head))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim)
+          .child([gone ? null : state.address, !gone && state.since ? dur(Date.now() - state.since) : null].filter(Boolean).join(" · "))))
+      .when(shown.length > 0, (el) => el.child(v_flex().w_full().gap(2).children(shown.map((q, i) => h_flex().w_full().gap(6).items_start()
+        .child(div().flex_none().text_size(12).text_color(c).child(`${i + 1}.`))
+        .child(div().flex_1().min_w(0).whitespace_normal().text_size(12).text_color(t.foreground).child(q))))))
+      .when(questions.length > shown.length, (el) => el.child(div().text_size(11.5).text_color(t.dim).child(`…and ${questions.length - shown.length} more`)))
+      .when(Boolean(text), (el) => el.child(div().w_full().whitespace_normal().text_size(12).text_color(t.foreground).child(text)))
+      .when(buttons.length > 0, (el) => el.child(h_flex().w_full().gap(6).items_center().flex_wrap().children(buttons)));
+  }
+
+  // The opened task's plan: the box, the answer field while its agent is there; an approved plan: what's next.
+  planPanel(task, kind, state, t) {
+    if (!inPlanning(task)) {
+      const left = this.runnableKids(task).length;
+      const planner = task.planner && liveAgents().find((a) => a.address === task.planner);
+      return v_flex().w_full().gap(6).px(10).py(8).flex_none().rounded(8).border_1().border_color(t.done + "66").bg(t.done + "14")
+        .child(h_flex().w_full().gap(6).items_center()
+          .child(svg("mods/board/check.svg").size(12).flex_none().text_color(t.done))
+          .child(div().flex_none().text_size(10).font_semibold().text_color(t.done).child("PLAN APPROVED")))
+        .child(div().w_full().whitespace_normal().text_size(12).text_color(t.foreground)
+          .child((left ? `Run its ${left} subtask${left === 1 ? "" : "s"} one by one, or start the whole task. ` : "Start it: the agent follows the steps and goes through the checks before it finishes. ") +
+            (planner ? `The session that made the plan (${planner.address}) is offered first.` : "")))
+        .child(h_flex().w_full().gap(6).items_center().flex_wrap()
+          .when(left > 0, (el) => el.child(this.solidButton("plan-run", "play", left > 1 ? `Run ${left} subtasks one by one with…` : "Start the subtask with…",
+            t.solid, t, (cx) => this.runSubtasks(task, cx))))
+          .child(this.startButton(task, t, "plan-start")));
+    }
+    const live = state && state.kind !== "gone" && state.kind !== "you";
+    return v_flex().w_full().gap(6).flex_none()
+      .child(this.planBox(task, kind, state, t, "plan-open", true))
+      .when(Boolean(live), (el) => el.child(h_flex().w_full().gap(6).items_center()
+        .child(Input.new(this.replyInput).flex_1().h(32).px(10).rounded(8).border_1().border_color(t.input)
+          .bg(t.background).text_size(12.5).text_color(t.foreground))
+        .child(this.pillButton("plan-send", "reply", "Send", t, (cx) => this.sendReply(task, cx)))
+        .child(this.iconButton("plan-go", "terminal", t, null, (cx) => this.goToAgent(task, cx), "Go to the planning agent"))));
+  }
+
+  // A To do card whose plan was approved.
+  planBadge(t, id) {
+    return h_flex().id(id).flex_none().h(18).px(6).gap(4).rounded(4).bg(t.done + "1f").items_center()
+      .text_size(11).font_medium().text_color(t.done).tooltip("Plan approved: Start with… runs it")
+      .child(svg("mods/board/check.svg").size(11).flex_none())
+      .child("Plan");
+  }
+
+  // ---------- subtasks ----------
+
+  // "3 of 5 subtasks" on a task that has some.
+  subtaskBadge(task, t, id) {
+    const c = this.subtaskCount(task);
+    if (!c.total) return null;
+    const all = c.done === c.total;
+    const parts = [c.done ? `${c.done} done` : null, c.review ? `${c.review} in review` : null,
+      c.doing ? `${c.doing} in progress` : null, c.todo ? `${c.todo} to do` : null].filter(Boolean);
+    return h_flex().id(id).flex_none().h(18).px(6).gap(4).rounded(4).bg(all ? t.done + "1f" : t.hover).items_center()
+      .text_size(11).font_medium().text_color(all ? t.done : t.muted).tooltip(`Subtasks: ${parts.join(" · ")}`)
+      .child(svg("mods/board/subtasks.svg").size(11).flex_none())
+      .child(`${c.done} of ${c.total} subtasks`);
+  }
+
+  // A subtask's line: the task it's a part of (in the opened task a click opens that one).
+  parentLine(task, t, id, clickable = false) {
+    const parent = this.byId().get(task.parent);
+    return h_flex().id(id).w_full().gap(5).items_center().text_size(11.5).text_color(t.dim)
+      .child(svg("mods/board/subtasks.svg").size(11).flex_none())
+      .child(div().flex_1().min_w(0).truncate().child(parent ? `Part of “${parent.title}”` : "Part of a task that is no longer on the board"))
+      .when(clickable && Boolean(parent), (el) => el.cursor_pointer().hover((s) => s.text_color(t.foreground))
+        .tooltip("Open that task")
+        .on_click((_e, cx) => { cx.stop_propagation(); this.switchDetail(parent, cx); }));
+  }
+
+  // From one opened task to another (a subtask, its parent): the fields are saved first.
+  switchDetail(task, cx) {
+    this.saveDetail(cx);
+    this.sel = task.id;
+    this.openDetail(task, cx);
+  }
+
+  // Its subtasks still waiting in To do, not queued: what "Run … one by one" gives an agent.
+  runnableKids(task) {
+    return (this.kids().get(task.id) ?? []).filter((x) => x.column === "todo" && !x.queued && !x.agent);
+  }
+
+  // The subtasks as a run: one agent does them one by one (the session that made the plan first).
+  runSubtasks(task, cx) {
+    const list = this.runnableKids(task);
+    if (!list.length) return;
+    const why = this.runBlock(list);
+    if (why) return notify({ title: "Can't run these", body: why, level: "warning", timeout: 5000 });
+    if (this.open === task.id) this.saveDetail(cx);
+    this.openStartMenu(list[0], this.startTarget(list[0]), list.slice(1), workedOn(list[0]), { planner: task.planner || null });
+  }
+
+  // The opened task's subtasks, in their order, each with where it is; a click opens it.
+  subtaskList(task, t) {
+    const list = this.kids().get(task.id) ?? [];
+    const c = this.subtaskCount(task);
+    return v_flex().w_full().gap(4).flex_none()
+      .child(h_flex().w_full().gap(8).items_center()
+        .child(div().flex_none().text_size(11.5).font_medium().text_color(t.dim).child("Subtasks"))
+        .child(this.subtaskBadge(task, t, "kids-count") ?? div()))
+      .child(v_flex().w_full().gap(1).p(4).rounded(8).border_1().border_color(t.border).bg(t.chrome)
+        .children(list.map((x, i) => {
+          const col = COLUMNS.find((cc) => cc.id === x.column);
+          const finished = x.column === "done";
+          return h_flex().id(`kid-${x.id}`).w_full().h(28).px(6).gap(8).items_center().rounded(6).cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => this.switchDetail(x, cx))
+            .child(div().flex_none().w(18).text_size(11.5).text_color(t.dim).child(`${i + 1}.`))
+            .child(div().size(7).flex_none().rounded(4).bg(t[col?.dot] ?? t.muted))
+            .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(finished ? t.muted : t.foreground)
+              .when(finished, (el) => el.line_through()).child(x.title))
+            .child(div().flex_none().text_size(11).text_color(t.dim).child(x.queued ? "queued" : col?.title ?? ""));
+        }))
+        .when(c.total > list.length, (el) => el.child(div().px(6).py(3).text_size(11.5).text_color(t.dim)
+          .child(`+ ${c.total - list.length} done and archived`))));
+  }
+
+  // "Edit" on a plan: the description becomes a text field (with what the file says now, if untouched).
+  editDescription(cx) {
+    this.descEditing = true;
+    this.descInput.focus();
+    cx.notify();
+  }
+
+  stopEditingDescription(cx) {
+    this.saveDetail(cx);
+    this.descEditing = false;
+    this.handle.focus();
+    cx.notify();
+  }
+
   card(task, col, t, states) {
     const ci = COLUMN_IDS.indexOf(col.id);
     const done = col.id === "done";
     const state = states.get(task.id) ?? null;
     const kind = this.kindOf(task, states);
-    const preview = oneLine(task.description);
-    const lastProgress = oneLine((task.progress ?? "").split("\n").filter((l) => l.trim()).pop() ?? "")
-      .replace(/^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/, "").replace(/^#+\s+/, "");
+    // Its plan is being made or waits for the person: the plan box takes the agent's place.
+    const planMode = inPlanning(task);
+    // Worked out once per task text (derived), not on every draw.
+    const info = derived(task);
+    const preview = info.preview;
+    const lastProgress = info.lastProgress;
     // In Review (and Done) the card shows the agent's "### Result" block instead.
-    const result = col.id === "review" || done ? resultOf(task.progress) : "";
-    const count = checkCount(task.progress);
+    const result = col.id === "review" || done ? info.result : "";
+    const count = info.count;
     // A solid button: the move that's next for the person.
     const solid = (label, icon, color, column) => h_flex().id(`fwd-${task.id}`).h(26).px(9).gap(5).flex_none().items_center()
       .rounded(6).bg(color).text_color(t.background).text_size(12).font_medium().cursor_pointer()
@@ -3631,6 +4204,7 @@ export default class Board extends View {
     const behind = col.id === "doing" && task.agent ? this.queueOf(task.agent).length : 0;
     const goButton = done ? null : this.agentButton(task, state, t, `go-${task.id}`);
     const startIcon = col.id === "todo" ? this.startButton(task, t, `startw-${task.id}`, true) : null;
+    const refineIcon = col.id === "todo" ? this.refineButton(task, t, `refw-${task.id}`, true) : null;
     const content = v_flex().flex_1().min_w(0).gap(6).p(10)
       .child(div().w_full().flex().flex_row().gap(8)
         .when(pickable, (el) => el.child(this.pickBox(task, tickAt >= 0, t)))
@@ -3639,8 +4213,11 @@ export default class Board extends View {
           .text_color(done || (prio === "low" && col.id === "todo") ? t.muted : t.foreground).when(done, (el) => el.line_through())
           .child(task.title))
         .when(queueNo > 0, (el) => el.child(this.queueBadge(queueNo, tickAt >= 0, t))))
-      .when(Boolean(state) && !done, (el) => el.child(this.agentLine(state, t, kind === "review" || kind === "lost" ? kind : null)))
-      .when(kind === "you", (el) => el.child(this.askBox(state, t)))
+      // A subtask: the task it's a part of.
+      .when(Boolean(task.parent), (el) => el.child(this.parentLine(task, t, `parent-${task.id}`)))
+      .when(Boolean(state) && !done && !planMode, (el) => el.child(this.agentLine(state, t, kind === "review" || kind === "lost" ? kind : null)))
+      .when(kind === "you" && !planMode, (el) => el.child(this.askBox(state, t)))
+      .when(planMode, (el) => el.child(this.planBox(task, kind, state, t, `plan-${task.id}`)))
       .when(kind === "lost", (el) => el.child(this.lostBox(task, state, t, `lost-${task.id}`)))
       .when(behind > 0, (el) => el.child(this.holdLine(state ? kind : "gone", behind, t)))
       .when(col.id === "todo" && Boolean(task.queued), (el) => el.child(this.queueLine(task, t, `unq-${task.id}`)))
@@ -3655,21 +4232,26 @@ export default class Board extends View {
         .when(ci > 0, (el) => el.child(this.iconButton(`back-${task.id}`, "chevron-left", t, null, (cx) => this.setColumn(task, COLUMN_IDS[ci - 1], cx), "Move back")))
         .when(!done, (el) => el.child(this.priorityButton(task, t, `prio-${task.id}`)))
         .when(count.total > 0, (el) => el.child(this.checkBadge(count, t, `count-${task.id}`)))
+        // A task split into parts: how many are done.
+        .when(this.subtaskCount(task).total > 0, (el) => el.child(this.subtaskBadge(task, t, `kids-${task.id}`)))
+        .when(col.id === "todo" && task.refine === "approved", (el) => el.child(this.planBadge(t, `planok-${task.id}`)))
         .when((this.filter == null || this.reviewMode) && Boolean(task.project), (el) => el.child(this.projectBadge(task.project, t)))
         .child(div().flex_1())
-        // To do: hand it to a running agent or start a new session.
+        // To do: a plan first (Refine), or hand it to a running agent / start a new session.
+        .when(Boolean(refineIcon), (el) => el.child(refineIcon))
         .when(Boolean(startIcon), (el) => el.child(startIcon))
         // A small next task for the same agent, in its session.
-        .when(!done && Boolean(state) && state.kind !== "gone", (el) => el.child(this.iconButton(`more-${task.id}`, "plus", t, null,
+        .when(!done && !planMode && Boolean(state) && state.kind !== "gone", (el) => el.child(this.iconButton(`more-${task.id}`, "plus", t, null,
           () => this.openQuickTask(task, state.address), "New task for this agent (the same session)")))
-        .when(!done && Boolean(goButton), (el) => el.child(goButton))
+        // (A planner waiting for the person has its Answer in the plan box.)
+        .when(!done && Boolean(goButton) && !(planMode && state?.kind === "you"), (el) => el.child(goButton))
         .child(this.iconButton(`copy-${task.id}`, "link", t, null, (cx) => this.copyLink(task, cx), "Copy task link for an agent"))
         .when(done, (el) => el.child(this.archiveButton(task, t, `arch-${task.id}`)))
         .child(this.deleteButton(task, t, `del-${task.id}`))
         .when(forward != null, (el) => el.child(forward)));
     // A flex row (not h_flex, which centers) so the colored bar runs the card's full height.
     return div().id(`card-${task.id}`).w_full().flex().flex_row().rounded(8).overflow_hidden()
-      .bg(kind === "you" ? t.blocked + "14" : kind === "lost" ? lostColor(t) + "14" : kind === "review" || kind === "check" ? reviewColor(t) + "14" : t.raised)
+      .bg(kind === "you" ? t.blocked + "14" : kind === "lost" ? lostColor(t) + "14" : kind === "review" || kind === "check" || kind === "plan" ? reviewColor(t) + "14" : t.raised)
       .border_1().border_color(picked || tickAt >= 0 ? t.accent : kind === "you" ? t.blocked + "66" : kind === "lost" ? lostColor(t) + "66" : t.border).cursor_pointer()
       .hover((s) => s.border_color(t.accent))
       .when(faded, (el) => el.opacity(0.25))
@@ -3684,7 +4266,7 @@ export default class Board extends View {
   }
 
   column(col, t, narrow, states) {
-    const items = this.sorted(this.shownTasks().filter((x) => x.column === col.id), states);
+    const items = this.columnTasks(col.id, states);
     const cards = items.length
       ? items.map((task) => this.card(task, col, t, states))
       : [div().px(6).py(10).text_size(12).text_color(t.dim).child(col.empty)];
@@ -3731,10 +4313,12 @@ export default class Board extends View {
         .child(div().size(7).flex_none().rounded(4).bg(t[c.dot] ?? t.muted))
         .child(c.title);
     }));
+    const refineBtn = this.refineButton(task, t, "refine-open");
     const top = h_flex().w_full().gap(8).items_center().flex_none()
       .child(this.pillButton("back", "chevron-left", "Board", t, (cx) => this.closeDetail(cx)))
       .child(div().flex_1())
       .when(!narrow, (el) => el.child(status))
+      .when(Boolean(refineBtn), (el) => el.child(refineBtn))
       .child(this.startButton(task, t))
       .child(this.iconButton("copy-open", "link", t, null, (cx) => this.copyLink(task, cx), "Copy task link for an agent"))
       .child(this.deleteButton(task, t, "del-open"));
@@ -3759,6 +4343,7 @@ export default class Board extends View {
       .child(this.progressEditing
         ? this.pillButton("progress-view", "check", "Done editing", t, (cx) => this.stopEditingProgress(cx))
         : this.pillButton("progress-edit", "edit", "Edit", t, (cx) => this.editProgress(task, cx)));
+    const planView = Boolean(task.refine) && !this.descEditing;
     const progressBody = this.progressEditing
       ? Textarea.new(this.progressInput).w_full().flex_none().px(10).py(8).rounded(8).border_1()
         .border_color(this.progressFocused ? t.accent : t.input).bg(t.background).text_size(13).text_color(t.foreground)
@@ -3770,6 +4355,8 @@ export default class Board extends View {
     const fields = v_flex().w_full().gap(8).pr(6).pb(4)
       // The agent's summary first: what was done and where the result is.
       .when(Boolean(result), (el) => el.child(this.resultBox(result, task, t, `result-open-${task.id}`)))
+      // Its parts, in their order.
+      .when(this.subtaskCount(task).total > 0, (el) => el.child(this.subtaskList(task, t)))
       .child(label("Title"))
       .child(Input.new(this.titleInput).w_full().h(36).px(10).flex_none().rounded(8).border_1()
         .border_color(this.titleFocused ? t.accent : t.input).bg(t.background).text_size(14).text_color(t.foreground))
@@ -3785,10 +4372,21 @@ export default class Board extends View {
         // A project that isn't on the board yet: pick its folder, and this task goes into it.
         .child(this.chip("pick-new", "+ New project", null, false, t, (cx) => this.pickProject(cx, task.id))))
       .when(this.newProject?.forTask === task.id, (el) => el.child(this.newProjectRow(t)))
-      .child(label("Description"))
+      // A plan reads as formatted text (headings, steps, checks), a field only after "Edit".
+      .child(h_flex().w_full().gap(8).items_center().flex_none()
+        .child(label(task.refine ? "Description · the plan" : "Description"))
+        .child(div().flex_1())
+        .when(Boolean(task.refine), (el) => el.child(this.descEditing
+          ? this.pillButton("desc-view", "check", "Done editing", t, (cx) => this.stopEditingDescription(cx))
+          : this.pillButton("desc-edit", "edit", "Edit", t, (cx) => this.editDescription(cx)))))
       // Grows with its text (see init), so a long description scrolls with the page.
-      .child(Textarea.new(this.descInput).w_full().flex_none().px(10).py(8).rounded(8).border_1()
-        .border_color(this.descFocused ? t.accent : t.input).bg(t.background).text_size(13).text_color(t.foreground))
+      .child(planView
+        ? v_flex().w_full().flex_none().px(12).py(10).rounded(8).border_1().border_color(t.border).bg(t.chrome).text_size(13)
+          .child(task.description.trim()
+            ? this.markdown(`desc-${task.id}`, task.description, task).selectable(true)
+            : div().text_color(t.dim).child("No description yet."))
+        : Textarea.new(this.descInput).w_full().flex_none().px(10).py(8).rounded(8).border_1()
+          .border_color(this.descFocused ? t.accent : t.input).bg(t.background).text_size(13).text_color(t.foreground))
       // Where agents report: kept apart from the description, updated live while they work.
       .child(progressHead)
       .child(progressBody)
@@ -3798,7 +4396,11 @@ export default class Board extends View {
     // Who works on it and how it goes, with the way to its terminal.
     const state = states.get(task.id) ?? null;
     const kind = this.kindOf(task, states);
-    const agentRow = state && v_flex().w_full().gap(6).p(8).flex_none().rounded(8).border_1()
+    // Its plan: being made, waiting for the person, or approved (To do).
+    const planMode = inPlanning(task);
+    const planRow = (planMode || (task.column === "todo" && task.refine === "approved" && !task.agent && !task.queued)) &&
+      this.planPanel(task, kind, state, t);
+    const agentRow = !planMode && state && v_flex().w_full().gap(6).p(8).flex_none().rounded(8).border_1()
       .border_color(kind === "you" ? t.blocked + "66" : kind === "lost" ? lostColor(t) + "66" : t.border)
       .bg(kind === "you" ? t.blocked + "14" : kind === "lost" ? lostColor(t) + "14" : t.chrome)
       .child(h_flex().w_full().gap(8).items_center()
@@ -3824,6 +4426,8 @@ export default class Board extends View {
       .child(top)
       .when(narrow, (el) => el.child(status))
       .child(priority)
+      .when(Boolean(task.parent), (el) => el.child(this.parentLine(task, t, "parent-open", true)))
+      .when(Boolean(planRow), (el) => el.child(planRow))
       .when(Boolean(agentRow), (el) => el.child(agentRow))
       .when(Boolean(history), (el) => el.child(history))
       .when(Boolean(queueRow), (el) => el.child(queueRow))
@@ -3850,6 +4454,7 @@ export default class Board extends View {
     const waiting = this.ordered(states).filter((x) => this.kindOf(x, states) === "you");
     const lost = this.ordered(states).filter((x) => this.kindOf(x, states) === "lost");
     const checks = this.visible().filter((x) => ["review", "check"].includes(this.kindOf(x, states))).length;
+    const plans = this.visible().filter((x) => this.kindOf(x, states) === "plan").length;
 
     const focusButton = h_flex().id("focus-mode").h(26).px(9).gap(5).flex_none().items_center().rounded(6)
       .border_1().border_color(this.focusMode ? t.blocked : t.border).when(this.focusMode, (el) => el.bg(t.blocked + "26"))
@@ -3877,6 +4482,7 @@ export default class Board extends View {
       .when(waiting.length > 0, (el) => el.child(div().text_size(12).font_medium().text_color(t.blocked).child(`${waiting.length} need${waiting.length === 1 ? "s" : ""} you`)))
       .when(lost.length > 0, (el) => el.child(div().text_size(12).font_medium().text_color(lostColor(t)).child(`${lost.length} without agent`)))
       .when(checks > 0, (el) => el.child(div().text_size(12).font_medium().text_color(reviewColor(t)).child(`${checks} to review`)))
+      .when(plans > 0, (el) => el.child(div().text_size(12).font_medium().text_color(reviewColor(t)).child(`${plans} plan${plans === 1 ? "" : "s"} to approve`)))
       .child(div().flex_1())
       .when(!shown && !narrow, (el) => el.child(div().text_size(11).text_color(t.dim)
         .child("j/k move · Enter go to agent · O open · X pick · P priority · F focus · R review")))
@@ -3886,6 +4492,8 @@ export default class Board extends View {
     // NEXT MOVE: the task that has waited for the person the longest.
     const next = waiting[0];
     const nextState = next ? states.get(next.id) : null;
+    // A plan with questions (its agent ended its turn): they're in the plan, answered from the opened task.
+    const nextQs = next && inPlanning(next) && nextState?.kind !== "you" ? derived(next).questions : [];
     const nextMove = next && v_flex().w_full().flex_none().gap(6).px(12).py(10).rounded(8)
       .bg(t.blocked + "14").border_1().border_color(t.blocked + "66")
       .child(h_flex().w_full().gap(8).items_center()
@@ -3894,9 +4502,11 @@ export default class Board extends View {
           .child([next.project, nextState?.since ? `waiting ${dur(Date.now() - nextState.since)}` : null,
             waiting.length > 1 ? `${waiting.length - 1} more after it` : null].filter(Boolean).join(" · "))))
       .child(div().w_full().whitespace_normal().text_size(14).font_medium().text_color(t.foreground)
-        .child(this.asks[nextState.address] ? `${next.title} asks: “${this.asks[nextState.address]}”` : `${next.title}: the agent waits for you`))
+        .child(nextQs.length ? `${next.title}: the plan asks “${nextQs[0]}”${nextQs.length > 1 ? ` (and ${nextQs.length - 1} more)` : ""}`
+          : this.asks[nextState.address] ? `${next.title} asks: “${this.asks[nextState.address]}”` : `${next.title}: the agent waits for you`))
       .child(h_flex().w_full().gap(6).items_center()
-        .child(this.agentButton(next, nextState, t, "next-answer") ?? div())
+        .child((nextQs.length ? this.solidButton("next-answer", "reply", "Answer", t.blocked, t, (cx) => { this.sel = next.id; this.openDetail(next, cx); })
+          : this.agentButton(next, nextState, t, "next-answer")) ?? div())
         .child(this.pillButton("next-open", "chevron-right", "Open task", t, (cx) => { this.sel = next.id; this.openDetail(next, cx); })));
 
     // No agent waits: the next move is a task nobody works on any more.

@@ -425,6 +425,12 @@ clashes with ours). Its ideas were built into our `mods/board` instead:
   shared `board.model-lists`, `agentChoices()` reads panes/agents). Now `memo(key, f)` caches such per-draw answers
   (`drawCache`, only during `render`), the card builds its start/go buttons once, `agentStates` calls `panes()` once.
   Measured 45 → 11 ms with 21 tasks. Keep per-card work cheap; anything the same for every card goes through `memo`.
+- 2026-12-08: with ~60 tasks it was back at ~52 ms (interrupted). Per card, ~19 ms of the draw went to regexes over each
+  description/progress (preview, last progress line, Result, checkbox count). Now `derived(task)` keeps those per task id
+  (worked out again only when its texts change), and each column is sorted once per draw (`columnTasks`, kinds and groups
+  worked out once per task in `sorted`). Measured 52 → 25 ms with 62 tasks. How it was measured: a temporary
+  `globalThis` mark list filled in `render`/`card` (`performance.now()` exists) and written to a file from `tick`; remember
+  that a mod draws only while shown, so open the board tab before measuring.
 
 ## Agents that quit but left their shell open (2026-12-03)
 
@@ -469,3 +475,47 @@ clashes with ours). Its ideas were built into our `mods/board` instead:
   Backup: `board/code-backup/main.before-lost.js`.
 - Mind: a mod folder must get its `mod.json` before `main.js`, or Herdr docks it into the shown layout (happened with a test mod;
   `layouts/my-main.json` was restored from git).
+
+## Refine: a plan before the work; subtasks (2026-12-08)
+
+- "Refine…" (opened task in To do, top row; a wand icon on To do cards that have no plan yet; "Refine again…" once they
+  have one) opens the start window in refine mode (props `startMenu.refine`): header "Refine task", the same who / model /
+  effort columns, button "Refine". Running agents are offered only when free (no board task in progress, no other plan).
+  Its own memory: shared `board.last-refine` (a plan may be made with another model than the work; falls back to
+  `board.last-start`).
+- The planner gets `Herdr refine: <path> - prepare this task, do not do it yet. Its id is <id>. Read <mods/board/refine.md> …`
+  (its own prefix, so CLAUDE.md's "Herdr task:" rule and `findConversation` don't take it for the work). The guide
+  `mods/board/refine.md`: rewrite only the description into Goal / Steps / Done when / Needs from you (Ukrainian tasks:
+  Мета / Кроки / Як перевірити, що готово / Що потрібно від мене), questions as `- [ ]` under the last one (answered:
+  `- [x] … → answer`, nothing: `- Нічого`), split a task with several results into 2–7 subtask files with `parent: <id>`,
+  then `refine: ready`; never touch `column:` / `agent:` or the project. `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`
+  got a "Preparing a task" line about it.
+- Header lines: `refine: working | ready | approved`, `planner: <terminal>` (written only while in To do), `parent: <id>`;
+  `started:` is kept in To do while a plan is being made. The task stays in To do the whole time; its file isn't renamed
+  while planning (`rename` skips it: the planner has the path).
+- Board side: `inPlanning(task)` (To do, no agent, refine working/ready) and `planningAgent(task)`; `agentStates` follows
+  the planner like an agent (spinner, blocked, gone), `planKind` → `working` / `you` (blocked, or open questions with the
+  planner still there) / `plan` (to approve; also when the planner is gone or stopped without `ready`). Cards: a plan box
+  (MAKING A PLAN · PLAN · N QUESTIONS FOR YOU + Answer · PLAN READY + Approve plan / Open plan · PLAN NOT FINISHED);
+  header "N plans to approve"; NEXT MOVE shows a plan's first question with Answer (opens the task).
+  Opened task: the plan panel with an answer field (Enter → `hc send` to the planner with `replyMessage`, refine back to
+  `working`), Approve plan / Approve anyway, Go to agent; the description reads as formatted Markdown with "Edit" once a
+  task has `refine:`. Approved: "PLAN APPROVED" box with Start with… and "Run N subtasks one by one with…"; a green
+  "Plan" badge on the card. A planner making a plan counts as busy for queues (`holdingAgents`, `dispatchQueue`).
+- After Approve, Start with… offers the session that made the plan first (props `startMenu.planner`; preselected when
+  free, marked "made its plan"). The start message of an approved plan (or a subtask) adds "Its plan is approved: follow
+  its steps, and before you finish go through its list of checks" (`planned(task)`).
+- Subtasks: "3 of 5 subtasks" badge (done = column done + archived ones: `scanArchive` reads `board/archive` once per file,
+  the watch rescans on archive changes), "Part of “…”" line on the subtask (clickable in the opened task), a Subtasks list
+  in the opened task (click opens one), "Run N one by one with…" = the existing run/queue with the parent's planner first.
+  In To do a subtask sorts right under its parent. A `parent:` holding the parent's `created` number (Haiku did that once)
+  is read as that task.
+- Tested live with Claude Code Haiku (the test-ticket rule): a vague 3-feature task came back with all four sections,
+  4 questions with assumptions, the original text under Notes; an answer typed in (as the board sends it) ticked the
+  questions and split it into 3 subtask files; repeated planners found the existing subtasks and didn't duplicate them.
+  Card/opened-task/start-window states were checked on screenshots with fake planners (pwsh printing OSC 7501).
+  Not tried by hand: the clicks themselves (Approve, Send, Refine in the window).
+- Watch out when testing: a board pane opened with test props (`tab.new {mod: "board", props: {startMenu: …}}`) re-runs
+  `init` on every save of `main.js`; an auto-start hook in such a pane started a new agent on each save. Close test panes
+  before editing, and never leave an auto-start hook in.
+- Backup of the code before this: `board/code-backup/main.before-refine.js`.
