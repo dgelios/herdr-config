@@ -23,8 +23,9 @@
 // an overlay is a small dialog (title, project = the shown space's by default) that writes one new To do file.
 // "Refine…": the start window again, but the agent only prepares the task (mods/board/refine.md): it rewrites the
 // description into Goal / Steps / Done when / Needs from you, asks its questions (answered from the opened task), and may
-// split it into subtasks ("parent: <id>", "3 of 5 subtasks" on the card). The task stays in To do ("refine: working",
-// "ready", "approved"); the person approves the plan, then Start offers the session that made it.
+// split it into subtasks ("parent: <id>", "3 of 5 subtasks" on the card). It first studies the task and what it touches
+// ("refine: studying"), then writes the plan ("working"). The task stays in To do ("studying", "working", "ready",
+// "approved"); the person approves the plan, then Start offers the session that made it.
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView, ScrollHandle } from "gpui-base";
@@ -55,7 +56,8 @@ const NARROW = 760; // вужче за це колонки стають одна
 // started: when the board handed the task to an agent that was already running.
 // session: the agent's own conversation ("claude:<id>", "codex:<id>"), when the board knows it, so
 // Continue can resume it; past_agents: the terminals that worked on it before the current one.
-// refine: the plan before the work ("working": an agent makes it, "ready": it waits for the person,
+// refine: the plan before the work ("studying": an agent studies the task and what it touches, "working": it
+// writes the plan, "ready": it waits for the person,
 // "approved": the person agreed); planner: the terminal making the plan (To do only);
 // parent: the task this one is a part of (a subtask), by id.
 const KNOWN_KEYS = ["title", "project", "column", "created", "priority", "agent", "queued", "queued_at", "started", "session", "past_agents",
@@ -91,6 +93,8 @@ const ADDRESS_RE = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?$/;
 const ID_RE = /^[A-Za-z0-9_-]+$/;
 // What people (or agents) might write for the plan's state.
 const REFINE_ALIASES = {
+  studying: "studying", analyzing: "studying", analysing: "studying", researching: "studying", investigating: "studying",
+  exploring: "studying", reading: "studying",
   working: "working", planning: "working", refining: "working", started: "working",
   ready: "ready", done: "ready", "plan ready": "ready", review: "ready",
   approved: "approved", ok: "approved", accepted: "approved", yes: "approved",
@@ -252,7 +256,7 @@ function parseTask(id, text) {
     session: SESSION_RE.test(oneLine(meta.session)) ? oneLine(meta.session) : "",
     // Who worked on it before the current agent, oldest first.
     pastAgents: oneLine(meta.past_agents).split(/[\s,]+/).filter((x) => x && ADDRESS_RE.test(x)),
-    // Its plan: "" (none asked for), "working", "ready" or "approved"; and who makes it.
+    // Its plan: "" (none asked for), "studying", "working", "ready" or "approved"; and who makes it.
     refine: REFINE_ALIASES[oneLine(meta.refine).toLowerCase()] ?? "",
     planner: ADDRESS_RE.test(oneLine(meta.planner)) ? oneLine(meta.planner) : "",
     // A subtask: the id of the task it's a part of.
@@ -335,6 +339,8 @@ const LAST_MODEL = "board.last-model"; // shared: the model last picked per agen
 const LAST_START = "board.last-start";
 // shared, the same shape: what the start window opens with when it starts a planning agent (Refine).
 const LAST_REFINE = "board.last-refine";
+// The Claude model the Refine window starts on.
+const REFINE_MODEL = "sonnet";
 
 // Effort (how hard the model thinks), weakest first. Agents name the levels themselves; these are the usual ones.
 const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
@@ -544,16 +550,19 @@ const refineGuide = () => shownPath(`${appHome()}/mods/board/refine.md`);
 // agents' standing rules for board tasks (set column: doing…) and the board's own search for a
 // task's conversation don't take it for the work itself. No quotes or semicolons (a command-line argument).
 const refineMessage = (path, id) => `Herdr refine: ${path} - prepare this task, do not do it yet. Its id is ${id}. ` +
-  `Read ${refineGuide()} and follow it: turn the task into a plan in its file, ask what you need to know, ` +
-  "then wait for the person to approve the plan.";
+  `Read ${refineGuide()} and follow it: first study the task and what it touches (the project, its files, links), ` +
+  "and only then turn it into a plan in its file, ask what you still need to know, and wait for the person to approve the plan.";
 
 // The person's answer about a plan, typed into the planning agent's session.
 const replyMessage = (path, text) => `The person answers about the plan of ${path}: ${text} ` +
   "(Update the plan in the task file as the refine instructions say, then set refine: ready again.)";
 
+// Its plan is being made right now: the agent studies the task ("studying") or writes the plan ("working").
+const making = (task) => task?.refine === "studying" || task?.refine === "working";
+
 // A task whose plan is being made or waits for the person: in To do, nobody works on it yet,
-// "refine: working" or "ready". Approved plans and tasks already started aren't.
-const inPlanning = (task) => task?.column === "todo" && !task.agent && (task.refine === "working" || task.refine === "ready");
+// "refine: studying", "working" or "ready". Approved plans and tasks already started aren't.
+const inPlanning = (task) => task?.column === "todo" && !task.agent && (making(task) || task.refine === "ready");
 
 // The terminal making that plan ("" when none).
 const planningAgent = (task) => (inPlanning(task) ? oneLine(task.planner) : "");
@@ -579,7 +588,10 @@ function planQuestions(description) {
     const item = /^ ?(?:[-*+]|\d+[.)])[ \t]+(?:\[([ xX])\][ \t]*)?(.*)$/.exec(line);
     if (!item || item[1] === "x" || item[1] === "X") continue;
     const q = oneLine(item[2]);
-    if (q && !NOTHING_RE.test(q.replace(/[*_`]/g, ""))) out.push(q.replace(/\*\*(.+?)\*\*/g, "$1"));
+    // Shown as plain text on the card: a link as its text, no bold or code marks.
+    if (q && !NOTHING_RE.test(q.replace(/[*_`]/g, ""))) {
+      out.push(q.replace(/\[([^\]]*)\]\((?:<[^>]*>|[^)\s]*)\)/g, "$1").replace(/\*\*(.+?)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1"));
+    }
   }
   return out;
 }
@@ -885,7 +897,7 @@ async function holdingAgents(except = null) {
       const task = parseTask(id, text);
       if (task.column === "doing" && task.agent) held.add(task.agent);
       // Making a plan right now: a new task waits until that's done.
-      if (task.refine === "working" && planningAgent(task)) held.add(task.planner);
+      if (making(task) && planningAgent(task)) held.add(task.planner);
     }
   } catch {}
   return held;
@@ -1589,7 +1601,7 @@ export default class Board extends View {
     const s = states.get(task.id);
     if (s?.kind === "you" || s?.kind === "working") return s.kind;
     // Just started: its terminal isn't known yet (the board writes it a moment later).
-    if (!s && task.refine === "working" && !task.planner && Date.now() - (task.started || 0) < 90000) return "working";
+    if (!s && making(task) && !task.planner && Date.now() - (task.started || 0) < 90000) return "working";
     if (s && s.kind !== "gone" && derived(task).questions.length) return "you";
     return "plan";
   }
@@ -1710,7 +1722,7 @@ export default class Board extends View {
     for (const address of new Set(queued.map((t) => t.queued))) {
       // Free: its turn ended, no board task in progress with it, no plan it's making now.
       const free = isFree(live.get(address)) && !this.tasks.some((t) => (t.column === "doing" && t.agent === address) ||
-        (t.refine === "working" && planningAgent(t) === address));
+        (making(t) && planningAgent(t) === address));
       if (!free) { this.freeSince.delete(address); continue; }
       if (!this.freeSince.has(address)) this.freeSince.set(address, now);
       if (now - this.freeSince.get(address) < 3000 || now - (this.sentTo.get(address) ?? 0) < 15000) continue;
@@ -1726,7 +1738,7 @@ export default class Board extends View {
         // The files as they are now: another open board may have just sent one.
         await this.reload();
         if (this.tasks.some((t) => (t.column === "doing" && t.agent === pick.address) ||
-          (t.refine === "working" && planningAgent(t) === pick.address))) return;
+          (making(t) && planningAgent(t) === pick.address))) return;
         const next = this.tasks.filter((t) => t.column === "todo" && t.queued === pick.address)
           .sort((a, b) => (a.queuedAt || a.created) - (b.queuedAt || b.created))[0];
         // It may have quit while the files were read.
@@ -2414,6 +2426,8 @@ export default class Board extends View {
       const p = last.picks?.[key];
       this.picks[key] = p ? { model: p.model || null, effort: p.effort || null } : { model: old[key] || null, effort: null };
     }
+    // A plan is made with Sonnet unless picked otherwise in this window: it studies well enough, and costs less than Opus.
+    if (m.refine && this.picks.claude) this.picks.claude.model = REFINE_MODEL;
     this.modelLists = { ...(shared(MODEL_LISTS) ?? {}) };
     if (!this.modelLists.claude?.length) this.modelLists.claude = CLAUDE_MODELS;
     this.listState = {}; // agent key -> "loading" | "ok" | "failed"
@@ -2487,7 +2501,7 @@ export default class Board extends View {
       const quit = quitAddresses().has(a.address);
       const ok = !quit && await writeTask(file, m.id, (t) => {
         if (t.column !== "todo" || t.queued || t.agent) return false;
-        t.refine = "working";
+        t.refine = "studying";
         t.planner = a.address;
         t.started = Date.now();
       });
@@ -2893,7 +2907,7 @@ export default class Board extends View {
             closeOverlay(overlay);
             return;
           }
-          task.refine = "working";
+          task.refine = "studying";
           task.planner = "";
         } else {
           if (task.column === "doing" && !m.cont) break;
@@ -3219,7 +3233,8 @@ export default class Board extends View {
         .child(div().flex_none().text_size(11).text_color(t.dim).child("Esc")))
       // Refine: what the agent does (and doesn't).
       .when(Boolean(m.refine), (el) => el.child(div().w_full().whitespace_normal().text_size(11.5).text_color(t.dim)
-        .child("The agent only prepares it: rewrites the description into Goal, Steps, Done when and Needs from you, asks what it needs, " +
+        .child("The agent only prepares it: first it studies the task and what it touches (the project's files, links, related tasks), " +
+          "then rewrites the description into What I found, Goal, Steps, Done when and Needs from you, asks what it still needs, " +
           "and splits a big task into subtasks. It changes nothing in the project. You approve the plan, then Start.")))
       // Continue: someone worked on it before; whoever goes on reads its Progress.
       .when(Boolean(m.cont) && !m.refine, (el) => el.child(div().w_full().whitespace_normal().text_size(11.5).text_color(t.dim)
@@ -3998,13 +4013,16 @@ export default class Board extends View {
     const questions = derived(task).questions;
     const blocked = state?.kind === "you";
     const gone = !state || state.kind === "gone";
-    const unfinished = task.refine === "working" && kind === "plan";
+    const unfinished = making(task) && kind === "plan";
+    const studying = task.refine === "studying";
     const c = kind === "you" ? t.blocked : kind === "working" ? t.working : reviewColor(t);
-    const head = kind === "working" ? (state?.status === "starting" ? "STARTING THE PLANNER" : "MAKING A PLAN")
+    const head = kind === "working" ? (state?.status === "starting" ? "STARTING THE PLANNER" : studying ? "STUDYING THE TASK" : "MAKING A PLAN")
       : blocked ? "PLANNING · IT WAITS FOR YOU"
         : questions.length ? `PLAN · ${questions.length} QUESTION${questions.length === 1 ? "" : "S"} FOR YOU`
           : unfinished ? "PLAN NOT FINISHED" : "PLAN READY";
-    const text = kind === "working" ? (full ? "The agent reads the task and the project and writes the plan into the description. Nothing changes in the project." : null)
+    const text = kind === "working" ? (full ? (studying
+      ? "The agent reads the task and studies what it touches: the project's files and rules, links, related tasks. Then it writes the plan. Nothing changes in the project."
+      : "The agent writes the plan into the description: what it found, the steps, the checks, its questions. Nothing changes in the project.") : null)
       : blocked ? (this.asks[state.address] || "It waits for something in its terminal: open it to see.")
         : questions.length ? (full ? "Answer below (it goes to the agent, which updates the plan), or write the answers into the plan yourself." : null)
           : unfinished ? (gone ? `The planning agent ${state?.status === "exited" ? "quit" : "is gone"} before it said the plan is ready. Read the description: approve it, or refine again.`

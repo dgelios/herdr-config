@@ -519,3 +519,14 @@ clashes with ours). Its ideas were built into our `mods/board` instead:
   `init` on every save of `main.js`; an auto-start hook in such a pane started a new agent on each save. Close test panes
   before editing, and never leave an auto-start hook in.
 - Backup of the code before this: `board/code-backup/main.before-refine.js`.
+- **Study first (2026-12-08, asked by the person):** a plan must come from studying what the task touches, not from its
+  text alone. refine.md now has three stages: understand the task (kind, project via `board/projects.json`, every clue),
+  study it (the project's AGENTS/CLAUDE/README, the files the clues lead to, git log, related board tasks, every link),
+  then write the plan with a new section `## What I found` / `## Що я з'ясував` right after Goal (what it touches, how it
+  works now, files as links, what couldn't be checked); questions only for what reading can't answer, each saying what was
+  checked. New header value `refine: studying`: the board writes it at the start (`giveRefine`, `startWith`), the planner
+  sets `working` when it starts writing, then `ready`. `making(task)` = studying or working (replaces every
+  `refine === "working"` check: queues, `planKind`, PLAN NOT FINISHED); the card says STUDYING THE TASK, then MAKING A PLAN.
+  An answer sent from the opened task still sets `working`. The Refine window always opens with Claude on Sonnet
+  (`REFINE_MODEL`; effort and the other agents' picks still come from `board.last-refine`): Haiku studied too shallowly.
+  Backups: `board/code-backup/main.before-study.js`, `board/code-backup/refine.before-study.md`.
