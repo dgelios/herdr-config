@@ -3,8 +3,7 @@
     "panel": {
       "size": {
         "px": 1276.0
-      },
-      "hidden": false
+      }
     },
     "panel-body": {
       "active": "board"
