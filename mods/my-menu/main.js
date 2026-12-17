@@ -2,12 +2,14 @@
 // Opened as a popup with props { tab: "pane" | "tab" | "space" | "agent" | "global", target }.
 // "agent" (the Agents list) has target { terminal, name }.
 // ↑/↓ move, Enter runs, Esc closes. An item is [label, command, args];
-// a command "worktree" opens the worktree dialog instead.
+// a command "worktree" opens the worktree dialog instead; "copy-link" copies a line that points
+// another agent at the session (session-link.js).
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { run, props, closeOverlay, openOverlay, theme, keys, terminals, spaces, panes, exec, focused, agents, layout, setShared } from "herdr";
+import { run, props, closeOverlay, openOverlay, theme, keys, terminals, spaces, panes, exec, focused, agents, layout, setShared, notify } from "herdr";
 import { openBeside, ownTabs, machineOf } from "./arrange.js";
+import { sessionLink } from "./session-link.js";
 
 // A move handed to the Agents list (my-agents runs it on its "job" command).
 const JOB = "my-agents.job";
@@ -80,6 +82,7 @@ function items(p, git) {
             ]
           : []),
         ...(parent ? [[`Send back to ${parent.name || parent.address}`, "terminal.park", { terminal: term.address }]] : []),
+        ...(term ? [["Copy session link", "copy-link", { terminal: term.address }]] : []),
         ...(inTab ? [["Close pane", "pane.close", { pane: tg.pane }]] : []),
       ];
     }
@@ -101,6 +104,7 @@ function items(p, git) {
         ...(canComeBeside(tg.terminal, pane?.tab ?? null) ? [["Open beside", "beside", { terminals: [tg.terminal] }]] : []),
         ...(pane && termsIn(pane.tab).length > 1 ? [["Move to its own tab", "own-tab", { terminals: [tg.terminal] }]] : []),
         ...(agent ? [[agent.pinned ? "Unpin" : "Pin to the top", "terminal.pin", { terminal: tg.terminal, pinned: !agent.pinned }]] : []),
+        ["Copy session link", "copy-link", { terminal: tg.terminal }],
         ["Close agent…", "agent-close", { terminal: tg.terminal, name: tg.name }],
       ];
     }
@@ -128,6 +132,7 @@ function menuIcon(command, args) {
   if (command === "own-tab") return "mods/my-menu/tabs.svg";
   if (command === "terminal.pin") return `mods/workspace-chrome/${args?.pinned ? "pin" : "pin-off"}.svg`;
   if (command === "agent-close") return "mods/workspace-chrome/x.svg";
+  if (command === "copy-link") return "mods/my-menu/link.svg";
   const name = command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : "terminal";
   return `mods/workspace-chrome/${name}.svg`;
 }
@@ -177,6 +182,21 @@ export default class Menu extends View {
       });
       return;
     }
+    if (it[1] === "copy-link") {
+      // Looking up the conversation takes a moment; the menu stays open meanwhile
+      // (closing it would stop the lookup).
+      this.busy = true;
+      const overlay = props()?.overlay;
+      cx.spawn(async (cx) => {
+        let text = null;
+        try { text = await sessionLink(it[2].terminal); } catch {}
+        text = text || `Herdr session ${it[2].terminal}. While it runs: hc read ${it[2].terminal} --lines 200 shows its screen.`;
+        cx.write_to_clipboard(text);
+        notify({ title: "Session link copied", body: "Paste it to an agent in any space so it can look at this session.", level: "success", icon: "mods/my-menu/link.svg", timeout: 4000 });
+        closeOverlay(overlay);
+      });
+      return;
+    }
     closeOverlay(props()?.overlay);
     if (it[1] === "agent-close") {
       const { terminal, name } = it[2];
@@ -200,6 +220,8 @@ export default class Menu extends View {
   render(cx) {
     const t = theme();
     const list = items(props(), this.git);
+    // The terminal menu opens at a fixed 260 px: long lists get shorter rows so the last one fits.
+    const rowH = list.length > 8 ? 26 : list.length > 7 ? 28 : 31;
     return v_flex()
       .id("menu")
       .track_focus(this.handle)
@@ -222,7 +244,7 @@ export default class Menu extends View {
             .when(i > 0 && (it[1].endsWith(".close") || it[1] === "agent-close" || it[1] === "app.help" || (it[1] === "app.theme" && list[i - 1][1] !== "app.theme")), el => el.child(div().mx(7).my(4).h(1).bg(t.border)))
             .child(h_flex()
             .id(`mi-${i}`)
-            .h(31)
+            .h(rowH)
             .px(8)
             .gap(9)
             .rounded(7)

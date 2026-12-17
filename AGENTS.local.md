@@ -530,3 +530,27 @@ clashes with ours). Its ideas were built into our `mods/board` instead:
   An answer sent from the opened task still sets `working`. The Refine window always opens with Claude on Sonnet
   (`REFINE_MODEL`; effort and the other agents' picks still come from `board.last-refine`): Haiku studied too shallowly.
   Backups: `board/code-backup/main.before-study.js`, `board/code-backup/refine.before-study.md`.
+
+## "Copy session link": point an agent in another space at a session (2026-12-17)
+
+- The person wanted to reference one agent's session from an agent in another space. "Copy session link" is in the
+  Agents list's agent right-click menu (my-menu `agent`, popup height 152 → 184), in the terminal right-click menu
+  (my-menu `pane`, any terminal) and as a link button on hover in the pane header (`my-pane`). It copies one line and
+  shows a toast "Session link copied":
+  `Herdr session t84: Claude Code "<name>" (space <space>, <folder>). Whole conversation: <...>.jsonl. While it runs:
+  hc read t84 --lines 200 shows its screen, hc send t84 "<text>" messages it.`
+- Built in `mods/my-menu/session-link.js` (`sessionLink(address)`), with an identical copy in `mods/my-pane/session-link.js`
+  (keep both the same). How the conversation is found:
+  - Claude Code: `hc get <t> --json` gives the foreground process pid; `~/.claude/sessions/<pid>.json` holds its current
+    `sessionId` (follows /clear and /resume) and session name; fallback: `--session-id` / `--resume` in the command line.
+    File: `~/.claude/projects/<start folder, non-alphanumerics → "-">/<id>.jsonl` (else searched in every project folder).
+  - Codex keeps no per-process file: the newest `~/.codex/sessions/YYYY/MM/DD/rollout-…-<uuid v7>.jsonl` begun after the
+    terminal started, `originator: codex-tui`, same folder. Only when no other live Codex works in that folder (a wrong
+    conversation is worse than none); `codex resume <id>` in the command line is used as is.
+  - Other agents, shells, other machines: the line names the terminal only.
+- The terminal menu opens at a fixed 260 px: rows shrink to 28 px with 8 items and 26 px with 9+ so the last one fits.
+- `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` got a line under "Working with other agents": given "Herdr session <t>: …",
+  search/read the conversation file or `hc read` its screen; `hc send` only when the user asks.
+- Tested: links for a Claude, a Codex and a shell terminal came out right (~50–60 ms); a Haiku helper given only the link
+  found the conversation and summed it up correctly. Not tried by hand: the clicks themselves, and the menus' look (opening
+  test popups on the person's screen while they typed was stopped on purpose).

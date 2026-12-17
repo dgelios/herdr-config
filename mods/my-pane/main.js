@@ -5,10 +5,12 @@
 // this pane. Props from the app: { pane, terminal }. Click: focus the pane.
 // Personal: every button has a tooltip, and a pane sharing its tab with other terminals
 // gets "Back to its own tab" (the Agents list, my-agents, does the move: see my-menu/arrange.js).
+// A link button copies a line that points another agent at this session (session-link.js).
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { panes, props, run, theme, home, layout, setShared, notify } from "herdr";
+import { sessionLink } from "./session-link.js";
 
 // A move handed to the Agents list (my-agents runs it on its "job" command).
 const JOB = "my-agents.job";
@@ -72,9 +74,20 @@ export default class Pane extends View {
       .tooltip(tip)
       .on_click((_e, cx) => {
         cx.stop_propagation();
-        typeof command === "function" ? command() : run(command, args);
+        typeof command === "function" ? command(cx) : run(command, args);
       })
       .child(svg(`mods/my-pane/${icon}.svg`).size(14));
+  }
+
+  // Copies the session link; the lookup runs in this header's task (it lives as long as the pane).
+  copyLink(terminal, cx) {
+    cx.spawn(async (cx) => {
+      let text = null;
+      try { text = await sessionLink(terminal); } catch {}
+      text = text || `Herdr session ${terminal}. While it runs: hc read ${terminal} --lines 200 shows its screen.`;
+      cx.write_to_clipboard(text);
+      notify({ title: "Session link copied", body: "Paste it to an agent in any space so it can look at this session.", level: "success", icon: "mods/my-pane/link.svg", timeout: 4000 });
+    });
   }
 
   render(cx) {
@@ -109,6 +122,7 @@ export default class Pane extends View {
       .when(st === "done", el => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
       .when(this.hovered, el => el
         .when(shared, el => el.child(this.button(t, `ph-t-${pane}`, "tabs", () => backToTab(p.terminal), null, "Back to its own tab (keeps running)")))
+        .when(Boolean(p.terminal), el => el.child(this.button(t, `ph-l-${pane}`, "link", (cx) => this.copyLink(p.terminal, cx), null, "Copy session link: paste it to an agent in another space")))
         .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }, "Split right: new terminal beside"))
         .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }, "Split down: new terminal below"))
         .child(this.button(t, `ph-z-${pane}`, p.zoomed ? "unzoom" : "zoom", "pane.zoom", { pane }, p.zoomed ? "Unzoom: show the other panes again" : "Zoom: fill the tab with this pane"))

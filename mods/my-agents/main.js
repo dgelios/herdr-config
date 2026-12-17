@@ -423,9 +423,9 @@ export default class Agents extends View {
       .child(svg("mods/workspace-chrome/terminal.svg").size(13));
   }
 
-  // Right-click on an agent: Open beside, Move to its own tab, Pin, Close (the my-menu mod).
+  // Right-click on an agent: Open beside, Move to its own tab, Pin, Copy session link, Close (the my-menu mod).
   agentMenu(address, name) {
-    openOverlay({ mod: "my-menu", kind: "popup", width: 220, height: 152, props: { tab: "agent", target: { terminal: address, name } } });
+    openOverlay({ mod: "my-menu", kind: "popup", width: 220, height: 184, props: { tab: "agent", target: { terminal: address, name } } });
   }
 
   peek(addr) {
