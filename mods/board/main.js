@@ -1205,6 +1205,10 @@ export default class Board extends View {
     // An opened task shows its progress as formatted text; the field below shows only after "Edit".
     this.progressEditing = false;
     this.linkAt = 0; // when a link in a card was clicked: that click doesn't also open the card
+    // Dragging a card to another column: { id, from, x, y, moved, over, blocked }. Nothing is written
+    // until the button is let go over another column (see endDrag).
+    this.drag = null;
+    this.dragEndedAt = 0; // when a drag ended: the click that ends it doesn't also open the card
     this.progressInput = TextareaState.new({ placeholder: "Agents write how the work goes here.", rows: 6 });
     this.progressInput.set_soft_wrap(true);
     this.progressInput.set_auto_grow(4, 1000);
@@ -3505,7 +3509,70 @@ export default class Board extends View {
       .child(div().w_full().text_size(12).text_color(muted ? t.muted : t.foreground).child(this.markdown(id, text, task)));
   }
 
+  // ---------- dragging a card to another column ----------
+
+  agentWorksNote() {
+    notify({ title: "An agent is working on this task", body: "Wait until it stops, then move the card.", level: "warning", timeout: 4000 });
+  }
+
+  // The left button went down on a card. Only remembers it: no redraw until the pointer really moves.
+  startDrag(task, states, e) {
+    if (this.open || this.reviewMode || !e?.position) return;
+    this.drag = {
+      id: task.id, from: task.column, x: e.position.x, y: e.position.y,
+      moved: false, over: null, blocked: this.kindOf(task, states) === "working",
+    };
+  }
+
+  // Every pointer move in the window: cheap unless a drag is on; redraws only when it starts.
+  dragMove(e, cx) {
+    const d = this.drag;
+    if (!d) return;
+    // The button is no longer held (let go outside the window, say): the drag is over.
+    if (e.pressed_button !== "left") {
+      this.drag = null;
+      if (d.moved) { this.dragEndedAt = Date.now(); cx.notify(); }
+      return;
+    }
+    if (d.moved) return;
+    if (Math.hypot(e.position.x - d.x, e.position.y - d.y) < 6) return;
+    if (d.blocked) {
+      // An agent works on it: the card stays where it is.
+      this.drag = null;
+      this.dragEndedAt = Date.now();
+      this.agentWorksNote();
+      return;
+    }
+    d.moved = true;
+    d.over = d.from;
+    cx.notify();
+  }
+
+  // The left button was let go anywhere in the window: the only place that decides where the card goes.
+  endDrag(cx) {
+    const d = this.drag;
+    if (!d) return;
+    this.drag = null;
+    if (!d.moved) return;
+    this.dragEndedAt = Date.now();
+    const task = this.tasks.find((x) => x.id === d.id);
+    if (task && d.over && d.over !== task.column) {
+      // The agent may have started working on it meanwhile.
+      if (this.kindOf(task, this.agentStates()) === "working") this.agentWorksNote();
+      else this.setColumn(task, d.over, cx);
+    }
+    cx.notify();
+  }
+
   key(e, cx) {
+    // Esc while a card is dragged: the drag is cancelled, nothing moves.
+    if (e.key === "escape" && this.drag) {
+      this.drag = null;
+      this.dragEndedAt = Date.now();
+      cx.stop_propagation();
+      cx.notify();
+      return;
+    }
     // Esc closes the new-project form first (on the board or in an opened task).
     if (e.key === "escape" && this.newProject && (!this.open || this.newProject.forTask === this.open)) {
       this.newProject = null;
@@ -4212,6 +4279,8 @@ export default class Board extends View {
     const bar = this.kindColor(kind, t) ?? (!done && prio === "high" ? priorityColor(prio, t) : null);
     const picked = this.sel === task.id;
     const faded = this.focusMode && !needsYou(kind);
+    // Being dragged: stays in its place, but dimmed.
+    const dragged = Boolean(this.drag?.moved) && this.drag.id === task.id;
     // A run: To do cards can be ticked ("Queue 1", "Queue 2"… in the order ticked); once handed to
     // an agent, the number is the task's place in that agent's queue.
     const pickable = col.id === "todo" && !task.queued;
@@ -4273,7 +4342,12 @@ export default class Board extends View {
       .border_1().border_color(picked || tickAt >= 0 ? t.accent : kind === "you" ? t.blocked + "66" : kind === "lost" ? lostColor(t) + "66" : t.border).cursor_pointer()
       .hover((s) => s.border_color(t.accent))
       .when(faded, (el) => el.opacity(0.25))
+      .when(dragged, (el) => el.opacity(0.4))
+      .when(Boolean(this.drag?.moved), (el) => el.cursor_grabbing())
+      .on_mouse_down("left", (e) => this.startDrag(task, states, e))
       .on_click((_e, cx) => {
+        // The click that ends a drag doesn't open the task (whichever of the two events comes first).
+        if (this.drag?.moved || Date.now() - this.dragEndedAt < 400) return;
         // A click on a link in the card's result opens the link, not the task.
         if (Date.now() - this.linkAt < 600) return;
         this.sel = task.id;
@@ -4310,8 +4384,22 @@ export default class Board extends View {
           .on_click((_e, cx) => (clearArmed ? this.archiveDone(cx) : this.arm("clear-done", cx)))
           .child(svg("mods/board/archive.svg").size(12))
           .child(clearArmed ? `Archive all ${items.length}?` : "Archive all")));
-    const list = v_flex().w_full().gap(6).children(cards);
-    const box = v_flex().gap(8).p(8).rounded(10).bg(t.chrome).border_1().border_color(t.border).min_w(0);
+    // A card is dragged over this column (not the one it came from): it will move here when let go.
+    const target = Boolean(this.drag?.moved) && this.drag.over === col.id && this.drag.from !== col.id;
+    const hint = div().w_full().h(36).flex_none().flex().items_center().justify_center().rounded(8)
+      .border_1().border_color(t.accent).text_size(12).font_medium().text_color(t.accent).child("Move here");
+    const list = v_flex().w_full().gap(6).children(target ? [hint, ...cards] : cards);
+    const box = v_flex().id(`colbox-${col.id}`).gap(8).p(8).rounded(10).bg(t.chrome).border_1().min_w(0)
+      .border_color(target ? t.accent : t.border)
+      .when(target, (el) => el.bg(t.accent + "14"))
+      .on_mouse_move((_e, cx) => {
+        const d = this.drag;
+        if (d?.moved && d.over !== col.id) { d.over = col.id; cx.notify(); }
+      })
+      .on_hover((hovered, cx) => {
+        const d = this.drag;
+        if (!hovered && d && d.over === col.id) { d.over = null; cx.notify(); }
+      });
     return narrow
       ? box.w_full().child(header).child(list)
       : box.flex_1().flex_basis(0).min_h(0)
@@ -4502,8 +4590,8 @@ export default class Board extends View {
       .when(checks > 0, (el) => el.child(div().text_size(12).font_medium().text_color(reviewColor(t)).child(`${checks} to review`)))
       .when(plans > 0, (el) => el.child(div().text_size(12).font_medium().text_color(reviewColor(t)).child(`${plans} plan${plans === 1 ? "" : "s"} to approve`)))
       .child(div().flex_1())
-      .when(!shown && !narrow, (el) => el.child(div().text_size(11).text_color(t.dim)
-        .child("j/k move · Enter go to agent · O open · X pick · P priority · F focus · R review")))
+      .when(!shown && !narrow, (el) => el.child(div().min_w(0).truncate().text_size(11).text_color(t.dim)
+        .child("j/k move · Enter go to agent · O open · X pick · P priority · F focus · R review · drag a card to move it")))
       .when(!shown, (el) => el.child(reviewButton))
       .when(!shown, (el) => el.child(focusButton));
 
@@ -4570,6 +4658,9 @@ export default class Board extends View {
             .children(this.shownColumns().map((c) => this.column(c, t, narrow, states)));
 
     return v_flex().id("board-root").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
+      .on_window_mouse_move((e, cx) => this.dragMove(e, cx))
+      .on_window_mouse_up("left", (_e, cx) => this.endDrag(cx))
+      .when(Boolean(this.drag?.moved), (el) => el.cursor_grabbing())
       .on_size_change((size, cx) => {
         if (Math.abs((size?.width ?? 0) - this.width) > 1) { this.width = size.width; cx.notify(); }
       })

@@ -554,3 +554,25 @@ clashes with ours). Its ideas were built into our `mods/board` instead:
 - Tested: links for a Claude, a Codex and a shell terminal came out right (~50–60 ms); a Haiku helper given only the link
   found the conversation and summed it up correctly. Not tried by hand: the clicks themselves, and the menus' look (opening
   test popups on the person's screen while they typed was stopped on purpose).
+
+## Board: drag cards between columns (2026-12-21)
+
+- Hold the left button on a card and drag it over another column; the card moves only when the button is let go there
+  (`setColumn`, so the same rules as the buttons: back to To do releases the agent). Nothing is written while dragging.
+- Code (all in `mods/board/main.js`): `this.drag = { id, from, x, y, moved, over, blocked }` and `this.dragEndedAt` in `init`;
+  `startDrag` (card `on_mouse_down`), `dragMove` (root `on_window_mouse_move`: 6 px threshold, cancels when the button is no
+  longer held), `endDrag` (root `on_window_mouse_up`: the only place that decides), Esc at the top of `key()` cancels.
+  Columns have `id` `colbox-<id>`; their `on_mouse_move` sets `drag.over`, `on_hover(false)` clears it.
+- Look while dragging: the card stays in place at 40% opacity, the column under the pointer (not the source one) gets an
+  accent border, a faint accent fill and a "Move here" box on top; `cursor_grabbing` on the root and the cards.
+- A card whose agent is `working` (`kindOf`) can't be dragged: past 6 px a warning toast "An agent is working on this task"
+  shows and the drag is forgotten; `endDrag` checks again (the agent may have started meanwhile). Waiting / stopped / gone
+  agents don't block. The buttons on the card are not affected.
+- The click that ends a drag doesn't open the task: `card` `on_click` returns when `this.drag?.moved` or within 400 ms of
+  `dragEndedAt` (event order isn't guaranteed). A click without moving 6 px still opens it.
+- 50 ms rule: `cx.notify()` only when the drag starts, `over` changes, or it ends — not on every move. No card copy under the pointer.
+- Off in Review mode and in an opened task. In the narrow board (columns stacked) it works too, but it doesn't scroll by itself.
+- Header hint got "· drag a card to move it" (truncates when the panel is narrow).
+- Backup before the change: `board/code-backup/main.before-drag.js`. The file is CRLF: keep it so when editing from a script.
+- Checked: `herdr-app check`, `herdr-app status` (no errors), a screenshot of the board. The dragging itself (a pointer in the
+  window) is for the person to try by hand.
