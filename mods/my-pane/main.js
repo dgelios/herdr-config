@@ -84,7 +84,7 @@ export default class Pane extends View {
     cx.spawn(async (cx) => {
       let text = null;
       try { text = await sessionLink(terminal); } catch {}
-      text = text || `Herdr session ${terminal}. While it runs: hc read ${terminal} --lines 200 shows its screen.`;
+      text = text || `Herdr session ${terminal}`;
       cx.write_to_clipboard(text);
       notify({ title: "Session link copied", body: "Paste it to an agent in any space so it can look at this session.", level: "success", icon: "mods/my-pane/link.svg", timeout: 4000 });
     });

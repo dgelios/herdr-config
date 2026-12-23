@@ -1,11 +1,12 @@
 // "Copy session link": one line that points another agent (in any space) at a session.
-// It names the terminal (while it runs: `hc read` shows its screen, `hc send` talks to it) and,
-// for Claude Code and Codex, the file with its whole conversation, which stays after it ends.
+// "Herdr session t8j: <file>": the terminal and, for Claude Code and Codex, the file with its whole
+// conversation, which stays after it ends; for OpenCode the command that prints it (it keeps all
+// sessions in one database). With neither: the program, its name and folder.
 //
 // An identical copy lives in mods/my-menu/session-link.js (a mod can't import from another
 // mod's folder): change both together.
 
-import { terminals, spaces, panes, home, readTextFile, hc } from "herdr";
+import { terminals, panes, home, readTextFile, hc, exec } from "herdr";
 import * as fs from "fs/promises";
 
 const onWindows = () => /^[A-Za-z]:/.test(home());
@@ -107,6 +108,29 @@ async function codexConversation(info, all) {
   return null;
 }
 
+// OpenCode doesn't say which session a terminal shows, only its title ("OC | <title>", cut to 37
+// characters and an ellipsis past 40). It is matched by title and folder; when several fit, only the
+// one named on the command line counts: a wrong conversation would be worse than none.
+async function opencodeSession(info, title) {
+  const m = /^OC \| (.+)$/.exec(String(title ?? "").trim());
+  const fg = info?.foreground;
+  const cwd = fg?.cwd ?? info?.cwd;
+  if (!m || !cwd) return null;
+  const want = m[1];
+  const program = /opencode(\.exe)?$/i.test(fg?.argv?.[0] ?? "") ? fg.argv[0] : "opencode";
+  let list = [];
+  try {
+    const r = await exec(program, ["session", "list", "--format", "json", "-n", "1000"], { cwd, timeout: 5000 });
+    list = JSON.parse(r.stdout);
+  } catch { return null; }
+  const fits = list.filter((s) => {
+    const t = String(s.title ?? "");
+    return /^ses_\w+$/.test(s.id) && sameFolder(s.directory, cwd) && (t.length > 40 ? `${t.slice(0, 37)}\u2026` : t).trim() === want;
+  });
+  if (fits.length === 1) return fits[0].id;
+  return fits.find((s) => (fg?.argv ?? []).some((a) => String(a) === s.id || String(a) === `--session=${s.id}`))?.id ?? null;
+}
+
 // What the session is called: the pane's name, the agent's own session name, its title.
 function nameOf(term, pane, conv) {
   const strip = (s) => String(s ?? "").replace(/^[^\p{L}\p{N}"'(\[]+/u, "").trim();
@@ -120,7 +144,6 @@ export async function sessionLink(address) {
   const all = terminals();
   const term = all.find((t) => t.address === address);
   const pane = panes().find((p) => p.terminal === address);
-  const space = term?.labels?.["herdr.space"] ? spaces().find((s) => s.id === term.labels["herdr.space"] || s.id.endsWith(`/${term.labels["herdr.space"]}`)) : null;
   const remote = address.includes("/");
   const info = remote ? null : await details(address);
   const key = term?.program?.key ?? null;
@@ -129,13 +152,17 @@ export async function sessionLink(address) {
   if (info && (key === "claude" || app === "claude-code" || /^claude(\.exe)?$/i.test(info.foreground?.name ?? ""))) conv = await claudeConversation(info);
   else if (info && (key === "codex" || app === "codex" || /^codex(\.exe)?$/i.test(info.foreground?.name ?? ""))) conv = await codexConversation({ ...info, address }, all);
 
+  // The conversation file says it all; how to use the line is in the agents' global instructions.
+  if (conv?.file) return `Herdr session ${address}: ${shown(conv.file)}`;
+
+  if (info && (key === "opencode" || app === "opencode")) {
+    const id = await opencodeSession(info, term?.title || info.title);
+    if (id) return `Herdr session ${address}: opencode session export ${id}`;
+  }
+
+  // Neither (a shell, another agent, another machine): what the terminal is and where.
   const program = term?.program?.name ?? "terminal";
   const name = nameOf(term, pane, conv);
   const folder = pane?.cwd ?? term?.cwd ?? info?.cwd ?? null;
-  const where = [space?.name ? `space ${space.name}` : null, folder ? shown(folder) : null].filter(Boolean).join(", ");
-  const parts = [`Herdr session ${address}: ${program}${name ? ` "${name.replace(/"/g, "'")}"` : ""}${where ? ` (${where})` : ""}.`];
-  if (conv?.file) parts.push(`Whole conversation: ${shown(conv.file)}.`);
-  else if (conv?.id) parts.push(`${program} session id: ${conv.id}.`);
-  parts.push(`While it runs: hc read ${address} --lines 200 shows its screen, hc send ${address} "<text>" messages it.`);
-  return parts.join(" ");
+  return `Herdr session ${address}: ${program}${name ? ` "${name.replace(/"/g, "'")}"` : ""}${folder ? ` (${shown(folder)})` : ""}${conv?.id ? `, session id ${conv.id}` : ""}`;
 }

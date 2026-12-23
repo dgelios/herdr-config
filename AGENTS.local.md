@@ -537,8 +537,8 @@ clashes with ours). Its ideas were built into our `mods/board` instead:
   Agents list's agent right-click menu (my-menu `agent`, popup height 152 → 184), in the terminal right-click menu
   (my-menu `pane`, any terminal) and as a link button on hover in the pane header (`my-pane`). It copies one line and
   shows a toast "Session link copied":
-  `Herdr session t84: Claude Code "<name>" (space <space>, <folder>). Whole conversation: <...>.jsonl. While it runs:
-  hc read t84 --lines 200 shows its screen, hc send t84 "<text>" messages it.`
+  `Herdr session t84: <...>.jsonl` (shortened 2026-12-23, the person wanted the bare minimum; how to use it is in the
+  global instructions below). Without a conversation file: `Herdr session t84: <program> "<name>" (<folder>)`.
 - Built in `mods/my-menu/session-link.js` (`sessionLink(address)`), with an identical copy in `mods/my-pane/session-link.js`
   (keep both the same). How the conversation is found:
   - Claude Code: `hc get <t> --json` gives the foreground process pid; `~/.claude/sessions/<pid>.json` holds its current
@@ -547,6 +547,10 @@ clashes with ours). Its ideas were built into our `mods/board` instead:
   - Codex keeps no per-process file: the newest `~/.codex/sessions/YYYY/MM/DD/rollout-…-<uuid v7>.jsonl` begun after the
     terminal started, `originator: codex-tui`, same folder. Only when no other live Codex works in that folder (a wrong
     conversation is worse than none); `codex resume <id>` in the command line is used as is.
+  - OpenCode (2026-12-23) keeps all sessions in one database, so the line gives a command: `Herdr session t8s: opencode
+    session export <id>`. The id is matched through `opencode session list` by the terminal title (`OC | <title>`) and the
+    folder; several sessions that fit → no id. OpenCode reads `~/.claude/CLAUDE.md` while `~/.config/opencode/AGENTS.md`
+    does not exist, so it needs no instructions of its own.
   - Other agents, shells, other machines: the line names the terminal only.
 - The terminal menu opens at a fixed 260 px: rows shrink to 28 px with 8 items and 26 px with 9+ so the last one fits.
 - `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` got a line under "Working with other agents": given "Herdr session <t>: …",
@@ -576,3 +580,9 @@ clashes with ours). Its ideas were built into our `mods/board` instead:
 - Backup before the change: `board/code-backup/main.before-drag.js`. The file is CRLF: keep it so when editing from a script.
 - Checked: `herdr-app check`, `herdr-app status` (no errors), a screenshot of the board. The dragging itself (a pointer in the
   window) is for the person to try by hand.
+
+## Folder button opens the folder its name shows (2026-12-23)
+
+- `>_` on a space header in `mods/my-agents` used `sp.folder` (where the space was made), while the name follows the
+  first terminal's live folder. Now `spaceFolder(sp)` finds the folder the name stands for: the live folders, then
+  `sp.folder`, and their parents; no match → the first live folder. Agent rows still use the agent's own live folder.

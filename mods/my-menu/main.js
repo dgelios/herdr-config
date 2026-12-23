@@ -190,7 +190,7 @@ export default class Menu extends View {
       cx.spawn(async (cx) => {
         let text = null;
         try { text = await sessionLink(it[2].terminal); } catch {}
-        text = text || `Herdr session ${it[2].terminal}. While it runs: hc read ${it[2].terminal} --lines 200 shows its screen.`;
+        text = text || `Herdr session ${it[2].terminal}`;
         cx.write_to_clipboard(text);
         notify({ title: "Session link copied", body: "Paste it to an agent in any space so it can look at this session.", level: "success", icon: "mods/my-menu/link.svg", timeout: 4000 });
         closeOverlay(overlay);

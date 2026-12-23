@@ -51,6 +51,23 @@ function agentPanes(sp, all = panes()) {
   return all.filter((p) => p.terminal && mine.has(p.terminal) && ids.has(p.tab));
 }
 
+// The folder a space's header name stands for. sp.folder is only where the space was made;
+// the name follows its first terminal's live folder (or the repo root above it). A name no
+// path holds ("~", or a typed one) gets the first live folder.
+function spaceFolder(sp, all = panes()) {
+  const live = sp.tabs.flatMap((tab) => all.filter((p) => p.tab === tab.id && p.cwd).map((p) => p.cwd));
+  const name = String(sp.name ?? "").toLowerCase();
+  for (const folder of [...live, sp.folder]) {
+    let path = String(folder ?? "").replace(/[\\/]+$/, "");
+    while (path) {
+      const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+      if (path.slice(cut + 1).toLowerCase() === name) return path;
+      path = path.slice(0, Math.max(cut, 0)).replace(/[\\/]+$/, "");
+    }
+  }
+  return live[0] || sp.folder;
+}
+
 // A folder for people: the home folder as ~.
 function shortFolder(folder, machine) {
   if (!folder) return "~";
@@ -323,7 +340,7 @@ export default class Agents extends View {
         .child(this.failed ? "Could not check installed agents" : "Checking installed agents…")));
   }
 
-  // Opens the "New here" popup for a space (its folder) or an agent (its live folder).
+  // Opens the "New here" popup for a space (the folder its name stands for) or an agent (its live folder).
   openNewMenu(target) {
     const cached = (shared(KNOWN)?.[target.machine ?? ""] ?? []).filter((a) => a.installed).length;
     openOverlay({ mod: "my-agents", kind: "popup", width: 240, height: 79 + (1 + Math.max(1, cached)) * 31, props: { newMenu: target } });
@@ -754,7 +771,7 @@ export default class Agents extends View {
         .when(Boolean(sp) && this.hovered === g.id, (el) => {
           const arrange = this.arrangeButton(t, sp);
           return el
-            .child(this.newButton(t, g.id, { space: sp.id, folder: sp.folder, machine: sp.machine }))
+            .child(this.newButton(t, g.id, { space: sp.id, folder: spaceFolder(sp, paneList), machine: sp.machine }))
             .when(Boolean(arrange), (el) => el.child(arrange));
         })
         .when(!open && Boolean(top) && top !== "idle", (el) => el.child(this.status(t, { status: top }, true)))
