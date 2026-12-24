@@ -5,6 +5,8 @@ import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, knownAgents, home, hc } from "herdr";
 // Moving terminals between tabs (park, then keep): shared with the context menus.
 import { waitFor, anchorPane, bringBeside, moveTerminal, openBeside, ownTabs } from "./arrange.js";
+// Which folder header each agent goes under.
+import { folderGroups } from "./folders.js";
 import { nextCommand } from "herdr";
 // A move handed over by the context menus (my-menu).
 const JOB = "my-agents.job";
@@ -49,23 +51,6 @@ function agentPanes(sp, all = panes()) {
   const mine = new Set(agents().filter((a) => a.space === sp.id && !quit.has(a.address)).map((a) => a.address));
   const ids = new Set(sp.tabs.map((tab) => tab.id));
   return all.filter((p) => p.terminal && mine.has(p.terminal) && ids.has(p.tab));
-}
-
-// The folder a space's header name stands for. sp.folder is only where the space was made;
-// the name follows its first terminal's live folder (or the repo root above it). A name no
-// path holds ("~", or a typed one) gets the first live folder.
-function spaceFolder(sp, all = panes()) {
-  const live = sp.tabs.flatMap((tab) => all.filter((p) => p.tab === tab.id && p.cwd).map((p) => p.cwd));
-  const name = String(sp.name ?? "").toLowerCase();
-  for (const folder of [...live, sp.folder]) {
-    let path = String(folder ?? "").replace(/[\\/]+$/, "");
-    while (path) {
-      const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
-      if (path.slice(cut + 1).toLowerCase() === name) return path;
-      path = path.slice(0, Math.max(cut, 0)).replace(/[\\/]+$/, "");
-    }
-  }
-  return live[0] || sp.folder;
 }
 
 // A folder for people: the home folder as ~.
@@ -565,10 +550,14 @@ export default class Agents extends View {
     const kidRank = (k) => { const s = kidStatus(k, this.listed); return RANK[s === "done" ? "idle" : s] ?? 0; };
     const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(all, a.address).map((s) => kidRank(s.t)))]));
     const rankOf = (a) => urgency.get(a.address);
-    // Grouped: agents follow the spaces' own order (a stable sort keeps their order inside a space).
+    // Read the pane snapshot once: every host read copies the whole list into JS.
+    const paneList = panes();
     const spaceList = spaces();
-    const spaceAt = new Map(spaceList.map((s, i) => [s.id, i]));
-    const placeOf = (a) => spaceAt.get(a.space) ?? spaceList.length;
+    // Grouped: agents follow the folder headers' order (a stable sort keeps their order inside one).
+    const folderList = folderGroups(spaceList, list, paneList, home());
+    const groupOf = new Map(folderList.flatMap((g, i) => g.members.map((a) => [a.address, { i, label: g.label }])));
+    const placeOf = (a) => groupOf.get(a.address)?.i ?? folderList.length;
+    const folderName = (a) => groupOf.get(a.address)?.label || a.space_name;
     if (byPriority) list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
     else list = [...list].sort((x, y) => placeOf(x) - placeOf(y));
     const pinned = list.filter((a) => a.pinned);
@@ -612,8 +601,6 @@ export default class Agents extends View {
     // A row reads "space \u00b7 detail": the detail is a tab someone named or the
     // agent's own title, never an automatic tab number unless two rows would
     // otherwise read the same.
-    // Read the pane snapshot once: every host read copies the whole list into JS.
-    const paneList = panes();
     const leads = leadPanes(paneList);
     const cwdOf = new Map(paneList.map((p) => [p.pane, p.cwd]));
     const spaceById = new Map(spaceList.map((s) => [s.id, s]));
@@ -626,9 +613,9 @@ export default class Agents extends View {
     const label = (a) => labels.get(a.address);
     const detail = new Map(list.map(a => [a.address, /^\d+$/.test(label(a)) ? null : label(a)]));
     const seen = {};
-    for (const a of list) { const k = `${a.space_name}\u0000${detail.get(a.address) ?? ""}`; seen[k] = (seen[k] ?? 0) + 1; }
+    for (const a of list) { const k = `${folderName(a)}\u0000${detail.get(a.address) ?? ""}`; seen[k] = (seen[k] ?? 0) + 1; }
     for (const a of list) {
-      if (detail.get(a.address) == null && seen[`${a.space_name}\u0000`] > 1) detail.set(a.address, label(a));
+      if (detail.get(a.address) == null && seen[`${folderName(a)}\u0000`] > 1) detail.set(a.address, label(a));
     }
 
     const row = (a, i, subs = []) => {
@@ -676,7 +663,7 @@ export default class Agents extends View {
       // Under a space header the space goes without saying; an automatic tab number says nothing.
       // Without a space header above (priority, pinned) the row names its space.
       const full = byPriority || isPinned;
-      const name = full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
+      const name = full ? folderName(a) || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
       return h_flex()
         .id(`ag-${a.address}`)
         .px(8)
@@ -725,22 +712,21 @@ export default class Agents extends View {
         else groups.push({ id, label: SECTION[r], status: SECTION_STATUS[r], members: [a] });
       }
     } else {
-      // Every space gets a header, even one without agents, since the Spaces list is hidden.
-      const bySpace = new Map();
-      for (const a of rest) {
-        if (!bySpace.has(a.space)) bySpace.set(a.space, []);
-        bySpace.get(a.space).push(a);
-      }
-      for (const sp of spaceList) groups.push({ id: `sp-${sp.id}`, space: sp, label: sp.name || "~", status: null, members: bySpace.get(sp.id) ?? [] });
-      for (const [id, members] of bySpace) {
-        if (!spaceAt.has(id)) groups.push({ id: `sp-${id}`, space: null, label: members[0].space_name || "", status: null, members });
+      // Every space gets a header, even one without agents, since the Spaces list is hidden;
+      // so does a folder agents run in that no space stands for (pinned agents have their own group).
+      for (const g of folderList) {
+        const members = g.members.filter((a) => !a.pinned);
+        if (g.space || members.length) groups.push({ ...g, status: null, members });
       }
     }
 
+    const focusedAgent = rest.find((a) => a.focused);
     // A space's header: click shows the space, right-click opens its menu (rename, close...),
-    // the chevron folds its agents.
+    // the chevron folds its agents. A folder no space stands for: click goes to its first agent.
     const spaceHeader = (g) => {
       const sp = g.space;
+      // The header above the focused agent, else the shown space's.
+      const active = focusedAgent ? g.members.includes(focusedAgent) : Boolean(sp?.active);
       const open = !this.folded.has(g.id);
       const top = g.members.reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
       return h_flex()
@@ -760,18 +746,19 @@ export default class Agents extends View {
           else if (this.hovered === g.id) this.hovered = null;
           cx.notify();
         })
-        .on_click(() => sp && run("space.select", { id: sp.id }))
+        .on_click(() => (sp ? run("space.select", { id: sp.id }) : run("pane.focus", { pane: g.members[0].pane })))
+        .tooltip(shortFolder(g.folder, g.machine))
         .when(Boolean(sp), (el) => el.on_mouse_down("right", () =>
           openOverlay({ mod: "my-menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: sp.id } } })))
-        .child(svg("mods/workspace-chrome/folder.svg").size(13).flex_none().text_color(sp?.active ? t.accent : t.dim))
-        .child(div().min_w(0).truncate().when(Boolean(sp?.active), (el) => el.font_semibold()).text_color(sp?.active ? t.foreground : t.muted).child(g.label))
-        .when(Boolean(sp?.machine), (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(sp.machine)))
+        .child(svg("mods/workspace-chrome/folder.svg").size(13).flex_none().text_color(active ? t.accent : t.dim))
+        .child(div().min_w(0).truncate().when(active, (el) => el.font_semibold()).text_color(active ? t.foreground : t.muted).child(g.label))
+        .when(Boolean(g.machine), (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(g.machine)))
         .when(g.members.length === 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child("no agents")))
         .child(div().flex_1())
-        .when(Boolean(sp) && this.hovered === g.id, (el) => {
-          const arrange = this.arrangeButton(t, sp);
+        .when(this.hovered === g.id, (el) => {
+          const arrange = sp ? this.arrangeButton(t, sp) : null;
           return el
-            .child(this.newButton(t, g.id, { space: sp.id, folder: spaceFolder(sp, paneList), machine: sp.machine }))
+            .child(this.newButton(t, g.id, { space: sp?.id ?? g.members[0].space, folder: g.folder, machine: g.machine }))
             .when(Boolean(arrange), (el) => el.child(arrange));
         })
         .when(!open && Boolean(top) && top !== "idle", (el) => el.child(this.status(t, { status: top }, true)))

@@ -586,3 +586,15 @@ clashes with ours). Its ideas were built into our `mods/board` instead:
 - `>_` on a space header in `mods/my-agents` used `sp.folder` (where the space was made), while the name follows the
   first terminal's live folder. Now `spaceFolder(sp)` finds the folder the name stands for: the live folders, then
   `sp.folder`, and their parents; no match → the first live folder. Agent rows still use the agent's own live folder.
+
+## Agents list groups by the folder an agent runs in (2026-12-24)
+
+- Herdr names an unnamed space after its git repo, so `cd F:\Corsair_sources\olympus_mcp; claude` sat under
+  "Corsair_sources". Now `mods/my-agents/folders.js` (`folderGroups`, no "herdr" imports, testable in node) puts each agent
+  under the header of its live folder (`panes()[i].cwd`, exact folder, same machine): its own space's, another space's,
+  else a new header right after its space (id `dir-…`, no space behind it: click = its first agent, no right-click menu).
+- When none of an unnamed space's terminals is in the folder its name stands for, its header shows the first agent's
+  (else first terminal's) folder name instead. A typed space name always stays; if no folder has that name ("Mail"),
+  its agents stay under it wherever they run.
+- Display only: terminals stay in their real spaces and tabs (tab bar, board, side by side go by those).
+  It replaced `spaceFolder` (the section above); headers have a tooltip with the full folder.
